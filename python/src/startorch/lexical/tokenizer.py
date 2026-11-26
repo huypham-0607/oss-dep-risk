@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from startorch.utils.duckdb import fetch_one
 from startorch.utils.logger import get_logger
-from startorch.lexical.doc_id_lookup import lookup_records, map_raw_ids
+from startorch.lexical.doc_id_lookup import LookupWriter, map_raw_ids
 from startorch.utils.paths import Profile, corpus_paths
 
 logger = get_logger(__name__)
@@ -196,41 +196,38 @@ class Tokenizer:
         (posting lists, doc lengths, graph adjacency) index by mapped_id
         instead, giving them O(1) flat-array access. mapped_id is the rank of
         raw_id, so only the ids are sorted. The file format is defined in
-        startorch.lexical.doc_id_lookup.
+        startorch.lexical.doc_id_lookup, whose LookupWriter also checks that the
+        ids are unique and sorted, and only puts the file in place once all of
+        them are written.
 
         Args:
             source_sql: A source query yielding (raw_id, text) rows.
-            lookup_file: Where to write doc_id_lookup.bin.
+            lookup_file: Where to write the lookup.
             row_per_chunk: Rows fetched from DuckDB per batch.
 
         Returns:
             Every raw_id in ascending order, so raw_ids[mapped_id] == raw_id.
 
         Raises:
-            RuntimeError: If the raw ids are not unique.
+            RuntimeError: If the raw ids are not unique, or their number changed
+                between counting them and reading them.
         """
         logger.info(f"Building doc_id lookup table.")
 
         doc_count = fetch_one(self.con.sql(f"SELECT count(*) FROM ({source_sql})"))[0]
         sorted_ids = self.con.sql(f"SELECT raw_id FROM ({source_sql}) ORDER BY raw_id ASC")
 
-        lookup_file.parent.mkdir(parents=True, exist_ok=True)
         logger.info(f"Writing doc_id lookup table to {lookup_file}.")
 
         raw_ids = np.empty(doc_count, dtype=np.int64)
         start = 0
-        with open(lookup_file, "wb") as out_file:
+        with LookupWriter(lookup_file, doc_count) as writer:
             for batch in sorted_ids.to_arrow_reader(row_per_chunk):
                 raw = batch.column("raw_id").to_numpy()
-                end = start + len(raw)
-                raw_ids[start:end] = raw
-                out_file.write(lookup_records(raw, start).tobytes())
-                start = end
-
-        # Strictly increasing also rules out duplicate ids, which would make
-        # two documents share a mapped_id.
-        if start != doc_count or not np.all(raw_ids[1:] > raw_ids[:-1]):
-            raise RuntimeError(f"doc_id lookup {lookup_file} is not {doc_count} unique, sorted ids.")
+                # The writer checks the order and the count before raw_ids is touched.
+                writer.write(raw)
+                raw_ids[start:start + len(raw)] = raw
+                start += len(raw)
 
         logger.info(f"Finished writing doc_id lookup table ({lookup_file}).")
         return raw_ids
@@ -303,7 +300,7 @@ class Tokenizer:
         Args:
             source_sql: A source query yielding (raw_id, text) rows.
             out_path: Folder for the token_*.bin files.
-            lookup_file: Where to write doc_id_lookup.bin.
+            lookup_file: Where to write the doc-id lookup.
             spill_path: DuckDB's spill directory for work that exceeds memory.
             row_per_chunk: Rows per DuckDB batch while building the lookup.
             chunk_per_file: With row_per_chunk, sets the tokens per output file.

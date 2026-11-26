@@ -83,7 +83,7 @@ class Profile:
         subset_dir: OpenAlex only. works_subset/<name>, whether or not it exists yet.
         collection: MS MARCO only. Path to collection.tsv.
         index_root: Root folder of this profile's index artifacts.
-        lookup_file: doc_id_lookup.bin, mapping raw ids to dense mapped ids.
+        lookup_file: The doc-id lookup, mapping raw ids to dense mapped ids.
         token_dir: Folder of token_*.bin files, the C++ build's input.
         posting_dir: The finished index: posting files, block metadata, metadata.bin.
         partial_dir: SPIMI partial blocks, an intermediate of the build.

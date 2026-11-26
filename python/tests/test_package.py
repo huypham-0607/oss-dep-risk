@@ -83,7 +83,7 @@ def test_openalex_filter_is_a_valid_boolean_expression(name):
 # paths.py change that moves any of them fails here.
 GOLDEN_PATHS = {
     ("full-en", "meta_path"): "/data/scholar_rank/posting/full-en/posting/metadata.bin",
-    ("full-en", "lookup_file"): "/data/scholar_rank/posting/full-en/lookup/doc_id_lookup.bin",
+    ("full-en", "lookup_file"): "/data/scholar_rank/posting/full-en/lookup/doc_ids.bin",
     ("full-en", "token_dir"): "/data/scholar_rank/posting/full-en/token_stream",
     ("full-en", "partial_dir"): "/data/scholar_rank/posting/full-en/posting/partial",
     ("full-en", "query_dir"): "/data/scholar_rank/benchmark/data/full-en",
