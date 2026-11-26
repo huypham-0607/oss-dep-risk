@@ -59,6 +59,7 @@ set(STARTORCH_SOURCES
     src/lexical/merge_inverted_blocks.cpp
     src/lexical/build_params.cpp
     src/lexical/build_index.cpp
+    src/lexical/index_writer.cpp
     src/lexical/query_engine.cpp
 )
 
@@ -110,6 +111,9 @@ target_link_libraries(merge_inverted_blocks_tests PRIVATE startorch_core GTest::
 add_executable(query_engine_tests tests/lexical/query_engine_tests.cpp)
 target_link_libraries(query_engine_tests PRIVATE startorch_core GTest::gtest_main)
 
+add_executable(index_writer_tests tests/lexical/index_writer_tests.cpp)
+target_link_libraries(index_writer_tests PRIVATE startorch_core GTest::gtest_main)
+
 pybind11_add_module(startorch_cpp python/bindings.cpp)
 target_link_libraries(startorch_cpp PRIVATE startorch_core)
 set_target_properties(startorch_cpp PROPERTIES
@@ -126,3 +130,4 @@ gtest_discover_tests(construct_inverted_blocks_tests)
 gtest_discover_tests(construct_doc_len_list_tests)
 gtest_discover_tests(merge_inverted_blocks_tests)
 gtest_discover_tests(query_engine_tests)
+gtest_discover_tests(index_writer_tests)

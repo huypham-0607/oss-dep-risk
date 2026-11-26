@@ -355,6 +355,14 @@ QueryEngine::QueryEngine(const fs::path& meta_path) : logger(__FILE_NAME__, Logg
     logger.log("Finished loading metadata and term_meta_mapping, loading doc_len_list...");
 
     read_doc_len_list(in_path / file_names::DOC_LEN_LIST, doc_len_list);
+    // IDF uses doc_len_list.size() as N; the build recorded the N it computed
+    // the block upper bounds with. If they differ, the bounds are not bounds.
+    if (doc_len_list.size() != index.n_docs) {
+        throw std::runtime_error(std::format(
+            "{} records N = {}, but {} gives {}. The index files do not belong together. Rebuild the index.",
+            meta_path.string(), index.n_docs, (in_path / file_names::DOC_LEN_LIST).string(), doc_len_list.size()
+        ));
+    }
 
     logger.log("Finished loading doc_len_list. Opening posting files...");
 

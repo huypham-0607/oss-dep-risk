@@ -2,6 +2,7 @@
 #define MERGE_INVERTED_BLOCKS_H
 
 #include "startorch/lexical/build_params.h"
+#include "startorch/lexical/index_format.h"
 #include "startorch/lexical/index_types.h"
 
 #include <filesystem>
@@ -115,69 +116,66 @@ std::vector<std::pair<std::string, TermMeta>> read_block_meta_file(
     const std::filesystem::path& in_path
 );
 
-// metadata.bin layout: magic "STMD", uint32 format version, then k1, b,
-// avgdl (float), block_size (int), split_size (size_t). Format 1 (before
-// 2026-09-19) began with three length-prefixed absolute paths instead.
-constexpr unsigned int METADATA_FORMAT_VERSION = 2;
+/**
+ * @brief Everything metadata.bin holds (index format 3).
+ *
+ * Binary layout, in the machine's byte order: magic "STMD", uint32 format
+ * version, then k1, b, avgdl (float), block_size (int32), split_size, n_docs,
+ * term_count, block_count, posting_file_count (uint64 each): 64 bytes.
+ * Format 1 (before 2026-09-19) began with index paths; format 2 (before
+ * lexical_opt's phase 3) stopped after split_size.
+ *
+ * The merge writes metadata.bin after every other index file, so its presence
+ * marks a finished build.
+ */
+struct IndexMetadata {
+    float k1 = 0.0f;
+    float b = 0.0f;
+    float avgdl = 0.0f;           // the engine must score with exactly the value the bounds were built with
+    int block_size = 0;
+    size_t split_size = 0;
+    doc_id_t n_docs = 0;          // N for IDF: the largest doc id with a length entry, plus 1
+    count_t term_count = 0;       // records in term_index.bin, not counting the sentinel
+    count_t block_count = 0;      // elements in each of the three block files
+    count_t posting_file_count = 0;
+};
+
+constexpr unsigned int METADATA_FORMAT_VERSION = index_format::VERSION;
 
 /**
- * @brief Write index build parameters in two forms: a plain-text key=value
- * file at out_path, one field per line - for humans to read/inspect, never
- * read back programmatically - and a binary twin at out_path with its
- * extension replaced by ".bin", the exact encoding read_metadata parses.
+ * @brief Write index metadata in two forms: a plain-text key=value file at
+ * out_path, for humans to read, never read back programmatically; and a
+ * binary twin at out_path with its extension replaced by ".bin", the exact
+ * encoding read_metadata parses.
  *
  * No paths are stored: every index file sits next to metadata.bin, which
  * load_index relies on.
  *
  * @param out_path path to write the human-readable metadata file to; the
  * binary file is written alongside it with the same stem and a .bin extension
- * @param k1 BM25 k1 parameter the index was built with
- * @param b BM25 b parameter the index was built with
- * @param avgdl average document length the block upper bounds were built
- * with - the query engine must score with this exact value
- * @param block_size BMW block size the index was built with
- * @param split_size posting-file split threshold the index was built with
+ * @throws std::runtime_error if either file cannot be written completely
  */
-void write_metadata(
-    const std::filesystem::path& out_path,
-    const float k1,
-    const float b,
-    const float avgdl,
-    const int block_size,
-    const size_t split_size
-);
+void write_metadata(const std::filesystem::path& out_path, const IndexMetadata& meta);
 
 /**
  * @brief Read back the binary metadata file written by write_metadata (the
- * .bin twin, not the human-readable .txt), populating every out-parameter.
- * Throws std::runtime_error on a missing, truncated or older-format file
- * (the message says to rebuild the index).
+ * .bin twin, not the human-readable .txt).
  *
  * @param in_path path to the .bin metadata file to read
+ * @throws std::runtime_error on a missing or truncated file, or one in another
+ * format (the message says to rebuild the index)
  */
-void read_metadata(
-    const std::filesystem::path& in_path,
-    float& k1,
-    float& b,
-    float& avgdl,
-    int& block_size,
-    size_t& split_size
-);
+IndexMetadata read_metadata(const std::filesystem::path& in_path);
 
 /**
- * @brief Everything load_index reads to open an index: the build parameters
- * from metadata.bin, plus every term's TermMeta from block_meta.bin.
+ * @brief Everything load_index reads to open an index: the metadata from
+ * metadata.bin, plus every term's TermMeta from block_meta.bin.
  *
  * posting_dir is the folder holding metadata.bin, block_meta.bin,
  * doc_len_list.bin and posting_*.bin.
  */
-struct IndexMeta {
+struct IndexMeta : IndexMetadata {
     std::filesystem::path posting_dir;
-    float k1;
-    float b;
-    float avgdl;
-    int block_size;
-    size_t split_size;
     std::vector<std::pair<std::string, TermMeta>> terms;
 };
 

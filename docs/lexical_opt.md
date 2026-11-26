@@ -169,6 +169,11 @@ at the end makes that work for the last term.
 
 **File headers.** Each data file starts with a magic number, the format version, and the element size, padded to
 a multiple of 8 bytes. The element size catches a mismatch if a type in `index_types.h` changes without a rebuild.
+As built (`index_format.h`): a 16-byte `FileHeader` of magic (4 bytes), version, element size and a reserved 0
+(`uint32` each). The magics are `STTS`, `STTI`, `STBD`, `STBA`, `STBU` and `STDL`, in the table's order.
+
+**`metadata.bin`, as built:** magic `STMD`, version 3, `k1`, `b`, `avgdl` (`float`), `block_size` (`int32`), then
+`split_size`, `n_docs`, `term_count`, `block_count`, `posting_file_count` (`uint64` each): 64 bytes.
 
 **`metadata.bin` holds the counts,** because a streaming writer only knows them at the end: the format version,
 `k1`, `b`, `avgdl`, `N`, the block size, the split size, the term count and the block count. The engine checks
@@ -248,15 +253,20 @@ When a term is finished, its record is complete: its blocks, `term_ub`, `end_add
 ```text
 build_index
 ├── SPIMI pass, counting document lengths            (unchanged)
-├── DocLenCounter → doc_len.bin                      dense 16-bit lengths; fails above 65,535
-└── merge, one term at a time, already in byte order
+├── └── merge, one term at a time, already in byte order
       ├── postings → posting_NNNN.bin                (unchanged; file splitting stays here)
       └── finished term → index writer
             ├── term bytes  → term_strings.bin
             ├── blocks      → block_doc_ids / block_addrs / block_ubs.bin
             └── term record → term_index.bin         first_block = the running block count
-end: the sentinel record, then metadata.bin with every count
+end: the sentinel record; doc_len.bin (dense 16-bit lengths, failing above 65,535);
+     then metadata.bin with every count
 ```
+
+**As built, the merge writes `doc_len.bin`,** not `DocLenCounter`: from the same length array it computes the block
+bounds with, so `N` in `metadata.bin`, `doc_len.bin` and the bounds cannot disagree. Every data file's last write is
+checked (`BufferedWriter::close()`, which throws; the destructor's flush cannot report errors), so `metadata.bin`
+only ever follows complete files.
 
 - **An index writer object** owns the five term and block files. `build_posting_list` hands it one finished term
   instead of filling `TermMeta` in a map. Splitting posting files stays in the merge loop, because that is where
@@ -462,7 +472,15 @@ changed, for the user to review and commit.
   `596b95f`.
 - **Phase 2: implemented 2026-11-26, awaiting review.** `uv run pytest` 146 passed and 20 skipped: the msmarco
   `index` tests skip until msmarco is rebuilt, because its lookup is now `doc_ids.bin`. `ctest` 200/200, with
-  no C++ change.
+  no C++ change. Committed as `cf2a1a7`.
+- **Phase 3: implemented 2026-11-26, awaiting review.** `ctest` 216/216 (16 new), `uv run pytest` 147 passed, 20
+  skipped.
+  - **Both formats are written during phases 3 and 4.** The build writes the six format 3 files next to format 2's
+    `block_meta.bin` and `doc_len_list.bin`, because the engine reads format 2 until phase 4. `metadata.bin` is
+    already version 3; the engine reads it and checks its `N` against the format 2 lengths. Phase 5 deletes the
+    format 2 writers.
+  - **The order check found invalid test fixtures.** `query_engine_tests.cpp` wrote partial blocks with terms out
+    of order, which real SPIMI output never has and the merge cannot handle. Its helper now sorts them.
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

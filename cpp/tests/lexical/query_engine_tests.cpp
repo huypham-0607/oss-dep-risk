@@ -723,10 +723,14 @@ namespace QueryEndToEndTest {
             write_doc_len_meta(merge_dir / file_names::DOC_LEN_META, entries.size(), total_frequency);
         }
 
+        // Terms are written in byte order, whatever order the test lists them
+        // in: a real partial block is sorted (construct_inverted_blocks sorts
+        // its dictionary), and the merge relies on it.
         void write_raw_block_multi(
             const std::string& file_name,
-            const std::vector<std::pair<std::string, std::vector<std::pair<unsigned long long, unsigned int>>>>& terms
+            std::vector<std::pair<std::string, std::vector<std::pair<unsigned long long, unsigned int>>>> terms
         ) {
+            std::sort(terms.begin(), terms.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
             SafeFile out(block_dir / file_name, "wb");
             unsigned int dict_size = terms.size();
             fwrite(&dict_size, sizeof(dict_size), 1, out.get());

@@ -18,6 +18,15 @@ namespace file_names {
     inline constexpr const char* DOC_LEN_LIST = "doc_len_list.bin";
     inline constexpr const char* DOC_LEN_META = "doc_len_meta.bin";
 
+    // Index format 3 data files (docs/lexical_opt.md §3.2). Each starts with
+    // an index_format::FileHeader; their element counts are in metadata.bin.
+    inline constexpr const char* TERM_STRINGS = "term_strings.bin";
+    inline constexpr const char* TERM_INDEX = "term_index.bin";
+    inline constexpr const char* BLOCK_DOC_IDS = "block_doc_ids.bin";
+    inline constexpr const char* BLOCK_ADDRS = "block_addrs.bin";
+    inline constexpr const char* BLOCK_UBS = "block_ubs.bin";
+    inline constexpr const char* DOC_LEN = "doc_len.bin";
+
     // Extension used when globbing a directory for partial SPIMI input
     // files (block_*.bin / token_*.bin) - matched by extension only, not
     // by the exact filename.

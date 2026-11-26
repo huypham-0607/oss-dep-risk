@@ -34,6 +34,21 @@ def test_index_spans_several_posting_files_and_blocks(fixture_index, fixture_cor
     assert len(dfs) == len(fixture_corpus_spec.words) + 3, "every fixture word, plus zeppelin, airship and history"
 
 
+def test_build_writes_index_format_3_files_and_metadata(fixture_index, fixture_corpus_spec):
+    names = startorch_cpp.file_names
+    for name in (names.TERM_STRINGS, names.TERM_INDEX, names.BLOCK_DOC_IDS, names.BLOCK_ADDRS, names.BLOCK_UBS, names.DOC_LEN):
+        assert (fixture_index.posting_dir / name).is_file(), name
+
+    meta = dict(line.split("=", 1) for line in (fixture_index.posting_dir / names.METADATA_TXT).read_text().split())
+    assert meta["format_version"] == "3"
+    assert int(meta["term_count"]) == len(startorch_cpp.read_term_df_mapping(fixture_index.meta_path))
+    # N stops at the last document with tokens: the corpus's largest raw id has none.
+    raw_ids = sorted(fixture_corpus_spec.docs)
+    last_with_tokens = max(i for i, raw_id in enumerate(raw_ids) if raw_id not in fixture_corpus_spec.empty_ids)
+    assert int(meta["n_docs"]) == last_with_tokens + 1 == len(raw_ids) - 1
+    assert int(meta["posting_file_count"]) == len(list(fixture_index.posting_dir.glob("posting_*.bin")))
+
+
 def test_lookup_maps_mapped_ids_to_sorted_raw_ids(fixture_index, fixture_corpus_spec):
     raw_ids = sorted(fixture_corpus_spec.docs)
     lookup = DocIdLookup(fixture_index.lookup_file)

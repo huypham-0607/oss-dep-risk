@@ -131,6 +131,9 @@ void BufferedWriter::flush() {
 }
 
 void BufferedWriter::fwrite(const void* const src, const size_t n, const size_t count) {
+    if (fd == -1) {
+        throw std::runtime_error(std::format("Failed to write file {}: it is already closed.", file_path.string()));
+    }
     const size_t bytes = n * count;
     const unsigned char* data = static_cast<const unsigned char*>(src);
     if (bytes > capacity - ptr) {
@@ -148,12 +151,23 @@ void BufferedWriter::fwrite(const void* const src, const size_t n, const size_t 
 }
 
 BufferedWriter::~BufferedWriter() {
+    if (fd == -1) return;
     try {
         flush();
     } catch (const std::runtime_error&) {
-        // Maybe should log something if the final flush fails.
+        // A destructor cannot report it. Callers that need to know call close().
     }
-    if (fd != -1) ::close(fd);
+    ::close(fd);
+}
+
+void BufferedWriter::close() {
+    if (fd == -1) return;
+    flush();
+    const int result = ::close(fd);
+    fd = -1;
+    if (result != 0) {
+        throw std::runtime_error(std::format("Failed to close file {}.", file_path.string()));
+    }
 }
 
 const long BufferedWriter::ftell() {

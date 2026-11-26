@@ -1,5 +1,6 @@
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
+#include "startorch/lexical/index_format.h"
 #include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/construct_inverted_blocks.h"
 #include "startorch/lexical/build_index.h"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -421,16 +423,18 @@ namespace MergeInvertedBlocksTest {
         ASSERT_TRUE(fs::exists(merge_dir / file_names::METADATA_TXT));
         ASSERT_TRUE(fs::exists(merge_dir / file_names::METADATA_BIN));
 
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        ASSERT_NO_THROW(read_metadata(merge_dir / file_names::METADATA_BIN, k1, b, avgdl, block_size, split_size));
+        IndexMetadata meta;
+        ASSERT_NO_THROW(meta = read_metadata(merge_dir / file_names::METADATA_BIN));
 
-        EXPECT_EQ(k1, 1.3f);
-        EXPECT_EQ(b, 0.6f);
-        EXPECT_EQ(avgdl, 1.0f);  // 2 tokens over 2 documents
-        EXPECT_EQ(block_size, 4);
-        EXPECT_EQ(split_size, (1ull << 20));
+        EXPECT_EQ(meta.k1, 1.3f);
+        EXPECT_EQ(meta.b, 0.6f);
+        EXPECT_EQ(meta.avgdl, 1.0f);  // 2 tokens over 2 documents
+        EXPECT_EQ(meta.block_size, 4);
+        EXPECT_EQ(meta.split_size, (1ull << 20));
+        EXPECT_EQ(meta.n_docs, 2u);
+        EXPECT_EQ(meta.term_count, 2u);
+        EXPECT_EQ(meta.block_count, 2u);
+        EXPECT_EQ(meta.posting_file_count, 1u);
     }
 
     TEST_F(MergeInvertedBlocksTest, AvgdlCountsOnlyDocumentsWithTokensAndMatchesBlockBounds) {
@@ -446,11 +450,10 @@ namespace MergeInvertedBlocksTest {
         const float k1 = 1.2f, b = 0.75f;
         auto tm = run_merge(k1, b, /*block_size=*/128);
 
-        float read_k1, read_b, avgdl;
-        int block_size;
-        size_t split_size;
-        read_metadata(merge_dir / file_names::METADATA_BIN, read_k1, read_b, avgdl, block_size, split_size);
+        const IndexMetadata meta = read_metadata(merge_dir / file_names::METADATA_BIN);
+        const float avgdl = meta.avgdl;
 
+        EXPECT_EQ(meta.n_docs, 4u) << "N spans doc ids 0 to 3, gaps included";
         EXPECT_EQ(avgdl, 3.0f) << "avgdl should be 6 tokens / 2 documents, not 6 / doc_len_list.size() = 1.5";
 
         // Scoring with the stored avgdl must never exceed the stored bounds.
@@ -464,6 +467,128 @@ namespace MergeInvertedBlocksTest {
         EXPECT_GE(block_ub, doc3);
         EXPECT_FLOAT_EQ(block_ub, std::max(doc0, doc3));
         EXPECT_FLOAT_EQ(tm["omega"].term_ub, std::max(doc0, doc3));
+    }
+
+    // --- Format 3 files, written alongside format 2 until lexical_opt's phase 5 ---
+
+    namespace {
+        std::vector<unsigned char> read_file(const fs::path& path) {
+            std::ifstream in(path, std::ios::binary);
+            return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        }
+
+        // The elements after a format 3 file's header. Fails the test if the
+        // header is not this file's, or the body is not whole elements.
+        template <typename T>
+        std::vector<T> format3_body(const fs::path& path, const char (&magic)[4]) {
+            const std::vector<unsigned char> bytes = read_file(path);
+            index_format::FileHeader header{};
+            EXPECT_GE(bytes.size(), sizeof(header)) << path;
+            if (bytes.size() < sizeof(header)) return {};
+            std::memcpy(&header, bytes.data(), sizeof(header));
+            EXPECT_EQ(std::memcmp(header.magic, magic, 4), 0) << path;
+            EXPECT_EQ(header.version, index_format::VERSION) << path;
+            EXPECT_EQ(header.element_size, sizeof(T)) << path;
+            const size_t body = bytes.size() - sizeof(header);
+            EXPECT_EQ(body % sizeof(T), 0u) << path;
+            std::vector<T> values(body / sizeof(T));
+            std::memcpy(values.data(), bytes.data() + sizeof(header), values.size() * sizeof(T));
+            return values;
+        }
+    }
+
+    TEST_F(MergeInvertedBlocksTest, Format3FilesDescribeTheSameIndexAsFormat2) {
+        // Doc id 4 has no tokens, so N (9) is not the document count (8).
+        // Two partial blocks, blocks of 2 postings, a posting file per term,
+        // and a non-ASCII term, which sorts after every ASCII one.
+        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{5,2},{6,3},{7,1},{8,2}});
+        const std::string accented = "\xc3\xa9t\xc3\xa9";
+        write_raw_block_multi(file_names::partial_block_file_name(0), {
+            {"alpha", {{0,1},{1,2},{2,1},{3,1}}},
+            {"beta",  {{1,1}}},
+            {"gamma", {{2,2},{3,1}}},
+            {"zeta",  {{0,3}}},
+        });
+        write_raw_block_multi(file_names::partial_block_file_name(1), {
+            {"alpha", {{5,1}}},
+            {"beta",  {{6,2}}},
+            {"gamma", {{5,1},{6,1},{7,1},{8,2}}},
+            {accented, {{8,1}}},
+        });
+
+        auto format2 = run_merge(/*k1=*/1.2f, /*b=*/0.75f, /*block_size=*/2, /*split_size=*/1);
+        const IndexMetadata meta = read_metadata(merge_dir / file_names::METADATA_BIN);
+
+        std::vector<std::string> expected_terms;
+        size_t expected_blocks = 0;
+        for (const auto& [term, tm] : format2) {
+            expected_terms.push_back(term);
+            expected_blocks += tm.block_meta_list.size();
+        }
+        std::sort(expected_terms.begin(), expected_terms.end());
+        ASSERT_EQ(expected_terms.back(), accented);
+
+        EXPECT_EQ(meta.n_docs, 9u);
+        EXPECT_EQ(meta.term_count, expected_terms.size());
+        EXPECT_EQ(meta.block_count, expected_blocks);
+        EXPECT_GT(meta.posting_file_count, 1u);
+        EXPECT_TRUE(fs::exists(merge_dir / file_names::posting_file_name(meta.posting_file_count - 1)));
+        EXPECT_FALSE(fs::exists(merge_dir / file_names::posting_file_name(meta.posting_file_count)));
+
+        const auto strings = format3_body<char>(merge_dir / file_names::TERM_STRINGS, index_format::TERM_STRINGS_MAGIC);
+        const auto records = format3_body<index_format::TermRecord>(merge_dir / file_names::TERM_INDEX, index_format::TERM_INDEX_MAGIC);
+        const auto doc_ids = format3_body<doc_id_t>(merge_dir / file_names::BLOCK_DOC_IDS, index_format::BLOCK_DOC_IDS_MAGIC);
+        const auto addrs = format3_body<addr_t>(merge_dir / file_names::BLOCK_ADDRS, index_format::BLOCK_ADDRS_MAGIC);
+        const auto ubs = format3_body<score_t>(merge_dir / file_names::BLOCK_UBS, index_format::BLOCK_UBS_MAGIC);
+
+        ASSERT_EQ(records.size(), meta.term_count + 1) << "every term plus the sentinel";
+        ASSERT_EQ(doc_ids.size(), meta.block_count);
+        ASSERT_EQ(addrs.size(), meta.block_count);
+        ASSERT_EQ(ubs.size(), meta.block_count);
+        EXPECT_EQ(records.back().string_offset, strings.size());
+        EXPECT_EQ(records.back().first_block, meta.block_count);
+
+        for (size_t i = 0; i < expected_terms.size(); i++) {
+            const index_format::TermRecord& r = records[i];
+            const std::string term(strings.data() + r.string_offset, r.string_length);
+            ASSERT_EQ(term, expected_terms[i]) << "terms in byte order, at position " << i;
+
+            const TermMeta& tm = format2.at(term);
+            EXPECT_EQ(r.doc_count, tm.doc_count) << term;
+            EXPECT_EQ(r.end_addr, tm.end_addr) << term;
+            EXPECT_EQ(r.file_index, tm.file_index) << term;
+            EXPECT_EQ(r.term_ub, tm.term_ub) << term;
+
+            ASSERT_EQ(records[i + 1].first_block - r.first_block, tm.block_meta_list.size()) << term;
+            for (size_t j = 0; j < tm.block_meta_list.size(); j++) {
+                EXPECT_EQ(doc_ids[r.first_block + j], tm.block_meta_list[j].doc_id) << term << " block " << j;
+                EXPECT_EQ(addrs[r.first_block + j], tm.block_meta_list[j].start_addr) << term << " block " << j;
+                EXPECT_EQ(ubs[r.first_block + j], tm.block_meta_list[j].block_ub) << term << " block " << j;
+            }
+        }
+
+        std::vector<unsigned int> lengths;
+        read_doc_len_list(doc_len_path(), lengths);
+        const auto doc_lens = format3_body<doc_len_t>(merge_dir / file_names::DOC_LEN, index_format::DOC_LEN_MAGIC);
+        ASSERT_EQ(doc_lens.size(), meta.n_docs);
+        ASSERT_EQ(lengths.size(), meta.n_docs);
+        for (size_t doc_id = 0; doc_id < lengths.size(); doc_id++) {
+            EXPECT_EQ(doc_lens[doc_id], lengths[doc_id]) << "doc " << doc_id;
+        }
+        EXPECT_EQ(doc_lens[4], 0u) << "the doc id with no tokens";
+    }
+
+    TEST_F(MergeInvertedBlocksTest, FailedBuildLeavesNoMetadata) {
+        // A document too long for doc_len_t fails the build after the term
+        // files are written. metadata.bin comes last, so it must not exist:
+        // the engine refuses a folder without it.
+        write_doc_len_list({{0, 70000}});
+        write_raw_block(file_names::partial_block_file_name(0), "aaa", {{0, 1}});
+
+        ASSERT_THROW(run_merge(), std::runtime_error);
+        EXPECT_TRUE(fs::exists(merge_dir / file_names::TERM_INDEX)) << "the build got past the term files";
+        EXPECT_FALSE(fs::exists(merge_dir / file_names::METADATA_BIN));
+        EXPECT_FALSE(fs::exists(merge_dir / file_names::METADATA_TXT));
     }
 
     // --- load_index / read_term_df_mapping ---
@@ -779,6 +904,20 @@ namespace MetadataTest {
             fs::remove_all(tmp_path);
         }
 
+        static IndexMetadata sample() {
+            IndexMetadata meta;
+            meta.k1 = 1.2f;
+            meta.b = 0.75f;
+            meta.avgdl = 39.72734f;
+            meta.block_size = 128;
+            meta.split_size = (1ull << 30);
+            meta.n_docs = 345897793ull;
+            meta.term_count = 24698967ull;
+            meta.block_count = 93937047ull;
+            meta.posting_file_count = 47;
+            return meta;
+        }
+
         fs::path tmp_path;
     };
 
@@ -786,52 +925,61 @@ namespace MetadataTest {
         fs::path txt_path = tmp_path / file_names::METADATA_TXT;
         fs::path bin_path = tmp_path / file_names::METADATA_BIN;
 
-        write_metadata(txt_path, 1.2f, 0.75f, 39.72734f, 128, (1ull << 30));
+        write_metadata(txt_path, sample());
         ASSERT_TRUE(fs::exists(bin_path));
-
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        read_metadata(bin_path, k1, b, avgdl, block_size, split_size);
+        EXPECT_EQ(fs::file_size(bin_path), 64u) << "format 3 metadata is 64 bytes";
 
         // Binary storage is exact - no tolerance needed.
-        EXPECT_EQ(k1, 1.2f);
-        EXPECT_EQ(b, 0.75f);
-        EXPECT_EQ(avgdl, 39.72734f);
-        EXPECT_EQ(block_size, 128);
-        EXPECT_EQ(split_size, (1ull << 30));
+        const IndexMetadata meta = read_metadata(bin_path);
+        EXPECT_EQ(meta.k1, 1.2f);
+        EXPECT_EQ(meta.b, 0.75f);
+        EXPECT_EQ(meta.avgdl, 39.72734f);
+        EXPECT_EQ(meta.block_size, 128);
+        EXPECT_EQ(meta.split_size, (1ull << 30));
+        EXPECT_EQ(meta.n_docs, 345897793ull);
+        EXPECT_EQ(meta.term_count, 24698967ull);
+        EXPECT_EQ(meta.block_count, 93937047ull);
+        EXPECT_EQ(meta.posting_file_count, 47u);
     }
 
-    TEST_F(MetadataTest, WriteThenReadRoundTripsWithDifferentValues) {
-        // Regression guard against field-order/field-name mixups (eg. the
-        // earlier split_size/block_size key collision), and against values
-        // that would NOT survive "%f" round-tripping (1.69161642f is one of
-        // the mismatching values found while investigating the text
-        // format's precision loss) - proves the binary path is unaffected.
+    TEST_F(MetadataTest, WriteThenReadRoundTripsValuesPastThirtyTwoBits) {
+        // Regression guard against field-order mixups, against values that
+        // would NOT survive "%f" round-tripping (1.69161642f lost precision in
+        // the old text format), and against any count stored narrower than
+        // 64 bits.
         fs::path txt_path = tmp_path / file_names::METADATA_TXT;
         fs::path bin_path = tmp_path / file_names::METADATA_BIN;
-        float k1 = 1.69161642f;
-        float b = 0.30673251f;
-        float avgdl = 2.71828183f;
+        IndexMetadata meta;
+        meta.k1 = 1.69161642f;
+        meta.b = 0.30673251f;
+        meta.avgdl = 2.71828183f;
+        meta.block_size = 256;
+        meta.split_size = 12345678ull;
+        meta.n_docs = 5000000001ull;
+        meta.term_count = 6000000002ull;
+        meta.block_count = 7000000003ull;
+        meta.posting_file_count = 8000000004ull;
 
-        write_metadata(txt_path, k1, b, avgdl, 256, 12345678ull);
+        write_metadata(txt_path, meta);
+        const IndexMetadata read = read_metadata(bin_path);
 
-        float read_k1, read_b, read_avgdl;
-        int block_size;
-        size_t split_size;
-        read_metadata(bin_path, read_k1, read_b, read_avgdl, block_size, split_size);
-
-        EXPECT_EQ(read_k1, k1);
-        EXPECT_EQ(read_b, b);
-        EXPECT_EQ(read_avgdl, avgdl);
-        EXPECT_EQ(block_size, 256);
-        EXPECT_EQ(split_size, 12345678ull);
+        EXPECT_EQ(read.k1, meta.k1);
+        EXPECT_EQ(read.b, meta.b);
+        EXPECT_EQ(read.avgdl, meta.avgdl);
+        EXPECT_EQ(read.block_size, 256);
+        EXPECT_EQ(read.split_size, 12345678ull);
+        EXPECT_EQ(read.n_docs, 5000000001ull);
+        EXPECT_EQ(read.term_count, 6000000002ull);
+        EXPECT_EQ(read.block_count, 7000000003ull);
+        EXPECT_EQ(read.posting_file_count, 8000000004ull);
     }
 
     TEST_F(MetadataTest, WriteMetadataAlsoWritesHumanReadableTextFile) {
         fs::path txt_path = tmp_path / file_names::METADATA_TXT;
+        IndexMetadata meta = sample();
+        meta.avgdl = 2.5f;
 
-        write_metadata(txt_path, 1.2f, 0.75f, 2.5f, 128, (1ull << 30));
+        write_metadata(txt_path, meta);
         ASSERT_TRUE(fs::exists(txt_path));
 
         SafeFile in(txt_path, "r");
@@ -841,63 +989,57 @@ namespace MetadataTest {
             content += buf;
         }
 
-        EXPECT_NE(content.find(std::format("format_version={}", METADATA_FORMAT_VERSION)), std::string::npos);
+        EXPECT_NE(content.find(std::format("format_version={}\n", METADATA_FORMAT_VERSION)), std::string::npos);
         EXPECT_NE(content.find("k1=1.2\n"), std::string::npos);
         EXPECT_NE(content.find("b=0.75\n"), std::string::npos);
         EXPECT_NE(content.find("avgdl=2.5\n"), std::string::npos);
         EXPECT_NE(content.find("block_size=128\n"), std::string::npos);
         EXPECT_NE(content.find("split_size=1073741824\n"), std::string::npos);
-        EXPECT_EQ(content.find("_dir="), std::string::npos) << "format 2 stores no paths";
+        EXPECT_NE(content.find("n_docs=345897793\n"), std::string::npos);
+        EXPECT_NE(content.find("term_count=24698967\n"), std::string::npos);
+        EXPECT_NE(content.find("block_count=93937047\n"), std::string::npos);
+        EXPECT_NE(content.find("posting_file_count=47\n"), std::string::npos);
+        EXPECT_EQ(content.find("_dir="), std::string::npos) << "no paths are stored";
     }
 
     TEST_F(MetadataTest, ReadThrowsOnMissingFile) {
-        fs::path bin_path = tmp_path / "does_not_exist.bin";
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        ASSERT_THROW(
-            read_metadata(bin_path, k1, b, avgdl, block_size, split_size),
-            std::runtime_error
-        );
+        ASSERT_THROW(read_metadata(tmp_path / "does_not_exist.bin"), std::runtime_error);
     }
 
     TEST_F(MetadataTest, ReadThrowsOnFileTruncatedBeforeTrailingField) {
         fs::path txt_path = tmp_path / file_names::METADATA_TXT;
         fs::path bin_path = tmp_path / file_names::METADATA_BIN;
-        write_metadata(txt_path, 1.2f, 0.75f, 2.5f, 128, (1ull << 30));
+        write_metadata(txt_path, sample());
 
-        // Every field up through block_size is intact; split_size (an
-        // 8-byte trailing field) is cut short.
-        auto full_size = fs::file_size(bin_path);
+        // Every field but the trailing 8-byte posting_file_count is intact.
         std::error_code ec;
-        fs::resize_file(bin_path, full_size - 4, ec);
+        fs::resize_file(bin_path, fs::file_size(bin_path) - 4, ec);
         ASSERT_FALSE(ec);
 
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        ASSERT_THROW(
-            read_metadata(bin_path, k1, b, avgdl, block_size, split_size),
-            std::runtime_error
-        );
+        ASSERT_THROW(read_metadata(bin_path), std::runtime_error);
+    }
+
+    TEST_F(MetadataTest, ReadThrowsOnFileWithTrailingBytes) {
+        fs::path txt_path = tmp_path / file_names::METADATA_TXT;
+        fs::path bin_path = tmp_path / file_names::METADATA_BIN;
+        write_metadata(txt_path, sample());
+        {
+            std::ofstream out(bin_path, std::ios::binary | std::ios::app);
+            out.put('x');
+        }
+        ASSERT_THROW(read_metadata(bin_path), std::runtime_error);
     }
 
     TEST_F(MetadataTest, ReadThrowsOnFileTruncatedInsideMagic) {
         fs::path txt_path = tmp_path / file_names::METADATA_TXT;
         fs::path bin_path = tmp_path / file_names::METADATA_BIN;
-        write_metadata(txt_path, 1.2f, 0.75f, 2.5f, 128, (1ull << 30));
+        write_metadata(txt_path, sample());
 
         std::error_code ec;
         fs::resize_file(bin_path, 1, ec);
         ASSERT_FALSE(ec);
 
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        ASSERT_THROW(
-            read_metadata(bin_path, k1, b, avgdl, block_size, split_size),
-            std::runtime_error
-        );
+        ASSERT_THROW(read_metadata(bin_path), std::runtime_error);
     }
 
     TEST_F(MetadataTest, ReadRejectsFormatOneFileWithRebuildMessage) {
@@ -913,14 +1055,39 @@ namespace MetadataTest {
             fwrite(&k1, sizeof(k1), 1, out.get());
         }
 
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
         try {
-            read_metadata(bin_path, k1, b, avgdl, block_size, split_size);
+            read_metadata(bin_path);
             FAIL() << "a format 1 file must not load";
         }
         catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("Rebuild the index"), std::string::npos) << e.what();
+        }
+    }
+
+    TEST_F(MetadataTest, ReadRejectsFormatTwoFileWithRebuildMessage) {
+        // Format 2: magic, version 2, then k1, b, avgdl, block_size, split_size.
+        fs::path bin_path = tmp_path / file_names::METADATA_BIN;
+        {
+            SafeFile out(bin_path, "wb");
+            fwrite("STMD", 1, 4, out.get());
+            unsigned int version = 2;
+            float k1 = 1.2f, b = 0.75f, avgdl = 39.7f;
+            int block_size = 128;
+            size_t split_size = (1ull << 30);
+            fwrite(&version, sizeof(version), 1, out.get());
+            fwrite(&k1, sizeof(k1), 1, out.get());
+            fwrite(&b, sizeof(b), 1, out.get());
+            fwrite(&avgdl, sizeof(avgdl), 1, out.get());
+            fwrite(&block_size, sizeof(block_size), 1, out.get());
+            fwrite(&split_size, sizeof(split_size), 1, out.get());
+        }
+
+        try {
+            read_metadata(bin_path);
+            FAIL() << "a format 2 file must not load";
+        }
+        catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("format 2"), std::string::npos) << e.what();
             EXPECT_NE(std::string(e.what()).find("Rebuild the index"), std::string::npos) << e.what();
         }
     }
@@ -933,13 +1100,6 @@ namespace MetadataTest {
             unsigned int version = METADATA_FORMAT_VERSION + 1;
             fwrite(&version, sizeof(version), 1, out.get());
         }
-
-        float k1, b, avgdl;
-        int block_size;
-        size_t split_size;
-        ASSERT_THROW(
-            read_metadata(bin_path, k1, b, avgdl, block_size, split_size),
-            std::runtime_error
-        );
+        ASSERT_THROW(read_metadata(bin_path), std::runtime_error);
     }
 }

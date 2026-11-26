@@ -95,6 +95,13 @@ public:
 
     // Bytes written so far, including those still buffered.
     const long ftell();
+
+    // Flush the buffer and close the file, throwing if either fails. The
+    // destructor also flushes, but must swallow errors, so a file whose
+    // completeness matters (anything written before an index's metadata.bin)
+    // is closed explicitly. Calling it again does nothing; writing after it
+    // throws.
+    void close();
 private:
     int fd;
     fs::path file_path;

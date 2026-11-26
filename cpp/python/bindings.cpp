@@ -19,6 +19,12 @@ PYBIND11_MODULE(startorch_cpp, m) {
     fn.attr("METADATA_BIN") = file_names::METADATA_BIN;
     fn.attr("DOC_LEN_LIST") = file_names::DOC_LEN_LIST;
     fn.attr("DOC_LEN_META") = file_names::DOC_LEN_META;
+    fn.attr("TERM_STRINGS") = file_names::TERM_STRINGS;
+    fn.attr("TERM_INDEX") = file_names::TERM_INDEX;
+    fn.attr("BLOCK_DOC_IDS") = file_names::BLOCK_DOC_IDS;
+    fn.attr("BLOCK_ADDRS") = file_names::BLOCK_ADDRS;
+    fn.attr("BLOCK_UBS") = file_names::BLOCK_UBS;
+    fn.attr("DOC_LEN") = file_names::DOC_LEN;
     fn.def("posting_file_name", &file_names::posting_file_name, py::arg("file_index"));
     fn.def("partial_block_file_name", &file_names::partial_block_file_name, py::arg("block_index"));
 
