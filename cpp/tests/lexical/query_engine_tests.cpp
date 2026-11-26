@@ -1,5 +1,8 @@
+#include "test_index_builder.h"
+
 #include "startorch/lexical/query_engine.h"
 #include "startorch/lexical/file_names.h"
+#include "startorch/lexical/index_reader.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/bm25.h"
@@ -10,20 +13,21 @@
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
-#include <format>
 #include <functional>
 #include <gtest/gtest.h>
 #include <latch>
+#include <memory>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
+using index_format::TermRecord;
 
 fs::path makeUniqueTempDir() {
     fs::path base = fs::temp_directory_path();
@@ -40,70 +44,62 @@ fs::path makeUniqueTempDir() {
     throw std::runtime_error("could not create temp dir");
 }
 
+// A hand-built index format 3 folder (see test_index_builder.h), opened
+// lazily: tests add terms first, and the first cursor finishes the index and
+// opens it. Cursors read the reader's mappings, so it lives until TearDown.
+class HandBuiltIndexTest : public testing::Test {
+protected:
+    void SetUp() override {
+        tmp_path = makeUniqueTempDir();
+        builder.emplace(tmp_path);
+    }
+
+    void TearDown() override {
+        reader.reset();
+        fs::remove_all(tmp_path);
+    }
+
+    const IndexReader& index() {
+        if (!reader) {
+            // Every posting file below the count must exist; tests that use
+            // only some file indexes get empty placeholders for the others.
+            for (count_t i = 0; i < builder->posting_file_count; i++) {
+                if (!fs::exists(tmp_path / file_names::posting_file_name(static_cast<unsigned int>(i)))) {
+                    const count_t count = builder->posting_file_count;
+                    builder->write_raw_posting_file(static_cast<unsigned int>(i), {});
+                    builder->posting_file_count = count;
+                }
+            }
+            reader = std::make_unique<IndexReader>(builder->finish(doc_lens, /*block_size=*/2, k1, b, avgdl));
+        }
+        return *reader;
+    }
+
+    const TermRecord& record(const std::string& term) {
+        const TermRecord* found = index().find_term(term);
+        if (found == nullptr) throw std::runtime_error("test term not in the index: " + term);
+        return *found;
+    }
+
+    PostingPointer make(const std::string& term, const int block_size) {
+        return PostingPointer(index(), record(term), block_size);
+    }
+
+    fs::path tmp_path;
+    std::optional<TestIndexBuilder> builder;
+    std::unique_ptr<IndexReader> reader;
+
+    std::vector<unsigned int> doc_lens = std::vector<unsigned int>(11, 1);
+    float k1 = 1.2f, b = 0.75f, avgdl = 1.0f;
+};
+
 // ===========================================================================
 // PostingPointer
 // ===========================================================================
 namespace PostingPointerTest {
-    class PostingPointerTest : public testing::Test {
+    class PostingPointerTest : public HandBuiltIndexTest {
     protected:
-
-        void SetUp() override {
-            tmp_path = makeUniqueTempDir();
-        }
-
-        void TearDown() override {
-            fs::remove_all(tmp_path);
-        }
-
-        fs::path tmp_path;
-
-        // Writes a posting_*.bin file directly, one contiguous block after
-        // another - mirrors flush_buffer's wire format (VBE delta resets to
-        // 0 at each block's first item, freq is a raw 4-byte native int).
-        // Returns the resulting BlockMeta list (absolute doc_id + real
-        // start_addr; block_ub taken from block_ubs).
-        std::vector<BlockMeta> write_posting_file(
-            const fs::path& path,
-            const std::vector<std::vector<std::pair<unsigned long long, unsigned int>>>& blocks,
-            const std::vector<float>& block_ubs
-        ) {
-            SafeFile out(path, "wb");
-            std::vector<BlockMeta> block_metas;
-            for (size_t bi = 0; bi < blocks.size(); bi++) {
-                size_t start_addr = (size_t)ftell(out.get());
-                unsigned long long last = 0;
-                unsigned char buf[BUFFER_LIMIT];
-                for (auto [doc_id, freq] : blocks[bi]) {
-                    int len = vbe_encode(doc_id - last, buf);
-                    fwrite(buf, sizeof(unsigned char), len, out.get());
-                    fwrite(&freq, sizeof(freq), 1, out.get());
-                    last = doc_id;
-                }
-                block_metas.push_back(BlockMeta(blocks[bi][0].first, start_addr, block_ubs[bi]));
-            }
-            return block_metas;
-        }
-
-        TermMeta make_term_meta(
-            const std::vector<BlockMeta>& block_metas,
-            unsigned int doc_count,
-            unsigned int file_index,
-            size_t end_addr,
-            float term_ub
-        ) {
-            TermMeta tm;
-            tm.term_ub = term_ub;
-            tm.end_addr = end_addr;
-            tm.doc_count = doc_count;
-            tm.file_index = file_index;
-            tm.block_meta_list = block_metas;
-            return tm;
-        }
-
-        std::unordered_map<std::string, TermMeta> term_meta_mapping;
-        std::unordered_map<unsigned int, SafeFileMmap> file_index_mapping;
-
-        // "alpha": 3 blocks (block_size=2), file_index=0.
+        // "alpha": 3 blocks (block_size=2), posting file 0.
         //   block0: [(0,f=1),(1,f=1)]           block_ub=0.2
         //   block1: [(5,f=2),(6,f=1)]            block_ub=0.5
         //   block2: [(10,f=3)]                   block_ub=0.9  (partial last block)
@@ -113,41 +109,24 @@ namespace PostingPointerTest {
         //   block1: (5)+f2, (1)+f1                = 1+4 + 1+4 = 10 bytes -> starts at 10, ends at 20
         //   block2: (10)+f3                       = 1+4 = 5 bytes        -> starts at 20, ends at 25
         void setupAlpha() {
-            fs::path path = tmp_path / file_names::posting_file_name(0);
-            auto blocks = write_posting_file(
-                path,
-                {
-                    {{0,1},{1,1}},
-                    {{5,2},{6,1}},
-                    {{10,3}},
-                },
-                {0.2f, 0.5f, 0.9f}
-            );
-            term_meta_mapping["alpha"] = make_term_meta(blocks, /*doc_count=*/5, /*file_index=*/0, /*end_addr=*/25, /*term_ub=*/0.9f);
-            file_index_mapping.emplace(0u, path);
+            auto blocks = builder->write_posting_file(0, {
+                {{0,1},{1,1}},
+                {{5,2},{6,1}},
+                {{10,3}},
+            }, {0.2f, 0.5f, 0.9f});
+            builder->add_term("alpha", TestIndexBuilder::term_meta(blocks, /*doc_count=*/5, /*file_index=*/0, /*end_addr=*/25, /*term_ub=*/0.9f));
         }
 
-        // "beta": single block (also last block), file_index=1.
+        // "beta": single block (also last block), posting file 1.
         //   block0: [(1,f=1),(2,f=1)]  block_ub=0.3
         // doc_count=2, term_ub=0.3. Bytes: (1)+f1,(1)+f1 = 5+5=10 -> end_addr=10.
         void setupBeta() {
-            fs::path path = tmp_path / file_names::posting_file_name(1);
-            auto blocks = write_posting_file(
-                path,
-                { {{1,1},{2,1}} },
-                {0.3f}
-            );
-            term_meta_mapping["beta"] = make_term_meta(blocks, /*doc_count=*/2, /*file_index=*/1, /*end_addr=*/10, /*term_ub=*/0.3f);
-            file_index_mapping.emplace(1u, path);
+            auto blocks = builder->write_posting_file(1, { {{1,1},{2,1}} }, {0.3f});
+            builder->add_term("beta", TestIndexBuilder::term_meta(blocks, /*doc_count=*/2, /*file_index=*/1, /*end_addr=*/10, /*term_ub=*/0.3f));
         }
 
-        PostingPointer makeAlpha() {
-            return PostingPointer("alpha", /*_block_size=*/2, term_meta_mapping, file_index_mapping);
-        }
-
-        PostingPointer makeBeta() {
-            return PostingPointer("beta", /*_block_size=*/2, term_meta_mapping, file_index_mapping);
-        }
+        PostingPointer makeAlpha() { return make("alpha", 2); }
+        PostingPointer makeBeta() { return make("beta", 2); }
     };
 
     // --- Constructor ---
@@ -163,26 +142,25 @@ namespace PostingPointerTest {
         EXPECT_FLOAT_EQ(pp.get_block_upper_bound(), 0.2f);
     }
 
-    TEST_F(PostingPointerTest, ConstructorThrowsOnUnknownTerm) {
+    TEST_F(PostingPointerTest, UnknownTermIsNotFound) {
         setupAlpha();
-        ASSERT_THROW(
-            PostingPointer("does_not_exist", 2, term_meta_mapping, file_index_mapping),
-            std::runtime_error
-        );
+        EXPECT_EQ(index().find_term("does_not_exist"), nullptr);
     }
 
-    TEST_F(PostingPointerTest, ConstructorThrowsOnMissingFileIndex) {
-        // "alpha" points at file_index=0, but never registering that entry
-        // in file_index_mapping should surface as a clear construction
-        // error, not a default-constructed/garbage SafeFileMmap.
-        fs::path path = tmp_path / file_names::posting_file_name(0);
-        auto blocks = write_posting_file(path, {{{0,1}}}, {0.1f});
-        term_meta_mapping["alpha"] = make_term_meta(blocks, 1, 0, 5, 0.1f);
-        // file_index_mapping intentionally left empty.
-        ASSERT_THROW(
-            PostingPointer("alpha", 2, term_meta_mapping, file_index_mapping),
-            std::runtime_error
-        );
+    TEST_F(PostingPointerTest, LookupRejectsATermInAPostingFileTheIndexDoesNotHave) {
+        // "alpha" claims posting file 1, but the index only has file 0. The
+        // lookup must fail clearly, not hand a cursor an unmapped file.
+        auto blocks = builder->write_posting_file(0, {{{0,1}}}, {0.1f});
+        builder->add_term("alpha", TestIndexBuilder::term_meta(blocks, 1, /*file_index=*/1, 5, 0.1f));
+        ASSERT_THROW(index().find_term("alpha"), std::runtime_error);
+    }
+
+    TEST_F(PostingPointerTest, ConstructorRejectsADocCountThatDoesNotFitTheBlocks) {
+        // 3 blocks of at most 2 postings hold 5 or 6 documents, not 7: the
+        // cursor would read past the last block's end.
+        auto blocks = builder->write_posting_file(0, {{{0,1},{1,1}}, {{5,2},{6,1}}, {{10,3}}}, {0.2f, 0.5f, 0.9f});
+        builder->add_term("alpha", TestIndexBuilder::term_meta(blocks, /*doc_count=*/7, 0, 25, 0.9f));
+        ASSERT_THROW(make("alpha", 2), std::runtime_error);
     }
 
     // --- Getters ---
@@ -381,17 +359,10 @@ namespace PostingPointerTest {
     TEST_F(PostingPointerTest, ReadPostingEntryThrowsOnUnterminatedVbe) {
         // 9 bytes, all < 128 (continuation bit never set) - read_posting_entry's
         // own VBE scan never finds a terminator within BUFFER_LIMIT(8) bytes.
-        fs::path path = tmp_path / file_names::posting_file_name(0);
-        {
-            SafeFile out(path, "wb");
-            unsigned char junk[9] = {1,1,1,1,1,1,1,1,1};
-            fwrite(junk, sizeof(unsigned char), 9, out.get());
-        }
-        std::vector<BlockMeta> blocks = { BlockMeta(0, 0, 0.1f) };
-        term_meta_mapping["broken"] = make_term_meta(blocks, 1, 0, 9, 0.1f);
-        file_index_mapping.emplace(0u, path);
+        builder->write_raw_posting_file(0, {1,1,1,1,1,1,1,1,1});
+        builder->add_term("broken", TestIndexBuilder::term_meta({ BlockMeta(0, 0, 0.1f) }, 1, 0, 9, 0.1f));
 
-        PostingPointer pp("broken", 1, term_meta_mapping, file_index_mapping);
+        PostingPointer pp = make("broken", 1);
         ASSERT_THROW(pp.get_frequency(), std::runtime_error);
     }
 }
@@ -400,101 +371,44 @@ namespace PostingPointerTest {
 // query()'s helper functions
 // ===========================================================================
 namespace QueryHelpersTest {
-    class QueryHelpersTest : public testing::Test {
+    class QueryHelpersTest : public HandBuiltIndexTest {
     protected:
-
-        void SetUp() override {
-            tmp_path = makeUniqueTempDir();
-        }
-
-        void TearDown() override {
-            fs::remove_all(tmp_path);
-        }
-
-        fs::path tmp_path;
-
-        std::vector<BlockMeta> write_posting_file(
-            const fs::path& path,
-            const std::vector<std::vector<std::pair<unsigned long long, unsigned int>>>& blocks,
-            const std::vector<float>& block_ubs
-        ) {
-            SafeFile out(path, "wb");
-            std::vector<BlockMeta> block_metas;
-            for (size_t bi = 0; bi < blocks.size(); bi++) {
-                size_t start_addr = (size_t)ftell(out.get());
-                unsigned long long last = 0;
-                unsigned char buf[BUFFER_LIMIT];
-                for (auto [doc_id, freq] : blocks[bi]) {
-                    int len = vbe_encode(doc_id - last, buf);
-                    fwrite(buf, sizeof(unsigned char), len, out.get());
-                    fwrite(&freq, sizeof(freq), 1, out.get());
-                    last = doc_id;
-                }
-                block_metas.push_back(BlockMeta(blocks[bi][0].first, start_addr, block_ubs[bi]));
-            }
-            return block_metas;
-        }
-
-        TermMeta make_term_meta(
-            const std::vector<BlockMeta>& block_metas,
-            unsigned int doc_count,
-            unsigned int file_index,
-            size_t end_addr,
-            float term_ub
-        ) {
-            TermMeta tm;
-            tm.term_ub = term_ub;
-            tm.end_addr = end_addr;
-            tm.doc_count = doc_count;
-            tm.file_index = file_index;
-            tm.block_meta_list = block_metas;
-            return tm;
-        }
-
-        std::unordered_map<std::string, TermMeta> term_meta_mapping;
-        std::unordered_map<unsigned int, SafeFileMmap> file_index_mapping;
-
-        // Corpus: doc_len_list {0:2,1:3,2:2,3:4,4:2} -> N=5, avgdl=2.6.
+        // Corpus: doc lengths {0:2,1:3,2:2,3:4,4:2} -> N=5, avgdl=2.6.
         //
-        // t1 (term_ub=1.0, df_t=3): 2 blocks (block_size=2), file_index=0
+        // t1 (term_ub=1.0, df_t=3): 2 blocks (block_size=2), posting file 0
         //   block0: [(0,f=1),(2,f=2)]  block_ub=0.7
         //   block1: [(4,f=1)]          block_ub=1.0
-        // t2 (term_ub=0.8, df_t=2): 1 block (also last), file_index=1
+        // t2 (term_ub=0.8, df_t=2): 1 block (also last), posting file 1
         //   block0: [(0,f=1),(3,f=1)]  block_ub=0.8
-        // t3 (term_ub=0.6, df_t=1): 1 block (also last), file_index=2
+        // t3 (term_ub=0.6, df_t=1): 1 block (also last), posting file 2
         //   block0: [(2,f=1)]          block_ub=0.6
         //
         // t1/t2/t3 have distinct doc_counts (3,2,1) so IDF-based tie-breaks
         // in advance_one (with std::less or std::less_equal) are unambiguous,
         // and distinct term_ub (1.0/0.8/0.6) so a posting's identity can be
         // recovered after sort_posting() reorders the vector.
-        std::vector<unsigned int> doc_len_list = {2,3,2,4,2};
-        const float avgdl = 2.6f;
-        const float k1 = 1.2f;
-        const float b = 0.75f;
+        void SetUp() override {
+            HandBuiltIndexTest::SetUp();
+            doc_lens = {2,3,2,4,2};
+            avgdl = 2.6f;
+        }
 
         void setupCorpus() {
-            fs::path p1 = tmp_path / file_names::posting_file_name(0);
-            auto b1 = write_posting_file(p1, { {{0,1},{2,2}}, {{4,1}} }, {0.7f, 1.0f});
-            term_meta_mapping["t1"] = make_term_meta(b1, 3, 0, /*end_addr=*/15, 1.0f);
-            file_index_mapping.emplace(0u, p1);
+            auto b1 = builder->write_posting_file(0, { {{0,1},{2,2}}, {{4,1}} }, {0.7f, 1.0f});
+            builder->add_term("t1", TestIndexBuilder::term_meta(b1, 3, 0, /*end_addr=*/15, 1.0f));
 
-            fs::path p2 = tmp_path / file_names::posting_file_name(1);
-            auto b2 = write_posting_file(p2, { {{0,1},{3,1}} }, {0.8f});
-            term_meta_mapping["t2"] = make_term_meta(b2, 2, 1, /*end_addr=*/10, 0.8f);
-            file_index_mapping.emplace(1u, p2);
+            auto b2 = builder->write_posting_file(1, { {{0,1},{3,1}} }, {0.8f});
+            builder->add_term("t2", TestIndexBuilder::term_meta(b2, 2, 1, /*end_addr=*/10, 0.8f));
 
-            fs::path p3 = tmp_path / file_names::posting_file_name(2);
-            auto b3 = write_posting_file(p3, { {{2,1}} }, {0.6f});
-            term_meta_mapping["t3"] = make_term_meta(b3, 1, 2, /*end_addr=*/5, 0.6f);
-            file_index_mapping.emplace(2u, p3);
+            auto b3 = builder->write_posting_file(2, { {{2,1}} }, {0.6f});
+            builder->add_term("t3", TestIndexBuilder::term_meta(b3, 1, 2, /*end_addr=*/5, 0.6f));
         }
 
         std::vector<PostingPointer> makeSortedPostings() {
             std::vector<PostingPointer> postings;
-            postings.push_back(PostingPointer("t1", 2, term_meta_mapping, file_index_mapping));
-            postings.push_back(PostingPointer("t2", 2, term_meta_mapping, file_index_mapping));
-            postings.push_back(PostingPointer("t3", 1, term_meta_mapping, file_index_mapping));
+            postings.push_back(make("t1", 2));
+            postings.push_back(make("t2", 2));
+            postings.push_back(make("t3", 1));
             sort_posting(postings);
             return postings;
         }
@@ -560,7 +474,7 @@ namespace QueryHelpersTest {
         float expected =
             calc_BM25(5, 3, 1.0f, 2.0f, avgdl, k1, b)  // t1 @ doc0 (tf=1, dl=2)
             + calc_BM25(5, 2, 1.0f, 2.0f, avgdl, k1, b); // t2 @ doc0 (tf=1, dl=2)
-        float actual = evaluate_prefix(postings, 1, doc_len_list, avgdl, k1, b);
+        float actual = evaluate_prefix(postings, 1, index().doc_lens(), avgdl, k1, b);
         EXPECT_NEAR(actual, expected, 1e-4f);
     }
 
@@ -568,13 +482,23 @@ namespace QueryHelpersTest {
         setupCorpus();
         // Deliberately not sorted/tied: index0 (doc=0) precedes pivot's doc (2).
         std::vector<PostingPointer> postings;
-        postings.push_back(PostingPointer("t1", 2, term_meta_mapping, file_index_mapping));
-        postings.push_back(PostingPointer("t3", 1, term_meta_mapping, file_index_mapping));
+        postings.push_back(make("t1", 2));
+        postings.push_back(make("t3", 1));
         ASSERT_NE(postings[0].get_doc_id(), postings[1].get_doc_id());
         ASSERT_THROW(
-            evaluate_prefix(postings, 1, doc_len_list, avgdl, k1, b),
+            evaluate_prefix(postings, 1, index().doc_lens(), avgdl, k1, b),
             std::runtime_error
         );
+    }
+
+    TEST_F(QueryHelpersTest, EvaluatePrefixRejectsADocumentWithoutALength) {
+        // A posting for doc 7 in an index of 5 documents: reading its length
+        // would go past doc_len.bin's mapping, so it must fail instead.
+        auto blocks = builder->write_posting_file(0, { {{7,1}} }, {1.0f});
+        builder->add_term("stray", TestIndexBuilder::term_meta(blocks, 1, 0, 5, 1.0f));
+        std::vector<PostingPointer> postings;
+        postings.push_back(make("stray", 2));
+        ASSERT_THROW(evaluate_prefix(postings, 0, index().doc_lens(), avgdl, k1, b), std::runtime_error);
     }
 
     TEST_F(QueryHelpersTest, AdvancePrefixAdvancesEveryTiedEntryPastTarget) {
@@ -592,8 +516,8 @@ namespace QueryHelpersTest {
     TEST_F(QueryHelpersTest, AdvancePrefixThrowsWhenPrefixIsNotATiedRun) {
         setupCorpus();
         std::vector<PostingPointer> postings;
-        postings.push_back(PostingPointer("t1", 2, term_meta_mapping, file_index_mapping));
-        postings.push_back(PostingPointer("t3", 1, term_meta_mapping, file_index_mapping));
+        postings.push_back(make("t1", 2));
+        postings.push_back(make("t3", 1));
         ASSERT_THROW(advance_prefix(postings, 1, 5), std::runtime_error);
     }
 
@@ -604,7 +528,7 @@ namespace QueryHelpersTest {
 
         // pivot=2 (t3, doc=2). Strictly-before-2 candidates: t1(df_t=3), t2(df_t=2).
         // Lower df_t -> higher IDF -> t2 is picked.
-        advance_one(postings, 2, doc_len_list.size(), 2, std::less<>{});
+        advance_one(postings, 2, index().doc_lens().size(), 2, std::less<>{});
 
         EXPECT_EQ(postings[t1].get_doc_id(), 0u) << "t1 (lower IDF) must be untouched";
         EXPECT_EQ(postings[t2].get_doc_id(), 3u) << "t2 (higher IDF) should have advanced";
@@ -619,7 +543,7 @@ namespace QueryHelpersTest {
         // pivot=2 (t3, doc=2). Candidates doc<=2: t1(df_t=3), t2(df_t=2),
         // t3(df_t=1). t3 has the lowest df_t -> highest IDF -> picked, and
         // since t3 has only the one posting, advancing it exhausts it.
-        advance_one(postings, 2, doc_len_list.size(), 3, std::less_equal<>{});
+        advance_one(postings, 2, index().doc_lens().size(), 3, std::less_equal<>{});
 
         EXPECT_EQ(postings[t1].get_doc_id(), 0u);
         EXPECT_EQ(postings[t2].get_doc_id(), 0u);
@@ -654,7 +578,7 @@ namespace QueryHelpersTest {
         // real answer is 2, not 4. Regression guard: this must NOT come
         // back as MAX_DOC_ID just because a fallback default happens to be
         // that.
-        unsigned long long target = get_new_candidate(postings, 1);
+        doc_id_t target = get_new_candidate(postings, 1);
         EXPECT_EQ(target, 2u);
     }
 
@@ -662,21 +586,18 @@ namespace QueryHelpersTest {
         // Dedicated minimal fixture: two single-block terms tied at the same
         // doc_id, so both report MAX_DOC_ID as their "next block" - the one
         // case where returning MAX_DOC_ID is actually correct.
-        fs::path p1 = tmp_path / "posting_u1.bin";
-        auto bu1 = write_posting_file(p1, { {{5,1}} }, {0.4f});
-        term_meta_mapping["u1"] = make_term_meta(bu1, 1, 10, 5, 0.4f);
-        file_index_mapping.emplace(10u, p1);
+        auto bu1 = builder->write_posting_file(0, { {{5,1}} }, {0.4f});
+        builder->add_term("u1", TestIndexBuilder::term_meta(bu1, 1, 0, 5, 0.4f));
 
-        fs::path p2 = tmp_path / "posting_u2.bin";
-        auto bu2 = write_posting_file(p2, { {{5,2}} }, {0.4f});
-        term_meta_mapping["u2"] = make_term_meta(bu2, 1, 11, 5, 0.35f);
-        file_index_mapping.emplace(11u, p2);
+        auto bu2 = builder->write_posting_file(1, { {{5,2}} }, {0.4f});
+        builder->add_term("u2", TestIndexBuilder::term_meta(bu2, 1, 1, 5, 0.35f));
 
+        doc_lens = std::vector<unsigned int>(6, 1);
         std::vector<PostingPointer> postings;
-        postings.push_back(PostingPointer("u1", 1, term_meta_mapping, file_index_mapping));
-        postings.push_back(PostingPointer("u2", 1, term_meta_mapping, file_index_mapping));
+        postings.push_back(make("u1", 1));
+        postings.push_back(make("u2", 1));
 
-        unsigned long long target = get_new_candidate(postings, 1);
+        doc_id_t target = get_new_candidate(postings, 1);
         EXPECT_EQ(target, MAX_DOC_ID);
     }
 }
@@ -997,6 +918,52 @@ namespace QueryEndToEndTest {
         auto [after, after_elapsed] = QueryEngine(renamed_dir / file_names::METADATA_BIN).query({"cat", "dog"}, 4);
         EXPECT_FALSE(after.empty());
         EXPECT_EQ(after, before);
+    }
+
+    TEST_F(QueryEndToEndTest, EngineReadsOnlyFormat3Files) {
+        // The build still writes format 2's files next to format 3's until
+        // lexical_opt's phase 5. Deleting them must not change any result:
+        // the engine reads term data and lengths from format 3 alone.
+        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        write_raw_block_multi(file_names::partial_block_file_name(0), {
+            {"cat",  {{0,1},{2,2},{4,1}}},
+            {"dog",  {{1,1},{2,1}}},
+            {"bird", {{3,1}}},
+        });
+        fs::path meta_path = build_index(1.2f, 0.75f, /*block_size=*/1);
+        const std::vector<std::vector<std::string>> queries = {{"cat"}, {"cat", "dog"}, {"cat", "dog", "bird"}};
+        std::vector<QueryResult> before;
+        for (const auto& terms : queries) before.push_back(QueryEngine(meta_path).query(terms, 5).first);
+
+        fs::remove(merge_dir / file_names::BLOCK_META);
+        fs::remove(merge_dir / file_names::DOC_LEN_LIST);
+        fs::remove(merge_dir / file_names::DOC_LEN_META);
+
+        QueryEngine engine(meta_path);
+        for (size_t i = 0; i < queries.size(); i++) {
+            EXPECT_EQ(engine.query(queries[i], 5).first, before[i]) << "query " << i;
+            EXPECT_EQ(engine.query_exhaustive(queries[i], 5).first, before[i]) << "query " << i;
+        }
+    }
+
+    TEST_F(QueryEndToEndTest, EngineLoadsAnIndexWhoseLastPostingFileIsEmpty) {
+        // The merge decides to start a new posting file after writing a term,
+        // so with a tiny split size its last posting file is empty. The engine
+        // must still load and search such an index.
+        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        write_raw_block_multi(file_names::partial_block_file_name(0), {
+            {"cat",  {{0,1},{2,2},{4,1}}},
+            {"dog",  {{1,1},{2,1}}},
+            {"bird", {{3,1}}},
+        });
+        fs::path meta_path = build_index(1.2f, 0.75f, /*block_size=*/2, /*split_size=*/1);
+        const IndexMetadata meta = read_metadata(meta_path);
+        ASSERT_GT(meta.posting_file_count, 1u);
+        ASSERT_EQ(fs::file_size(merge_dir / file_names::posting_file_name(meta.posting_file_count - 1)), 0u);
+
+        QueryEngine engine(meta_path);
+        EXPECT_EQ(engine.query({"cat", "dog", "bird"}, 5).first.size(), 5u);
+        EXPECT_EQ(engine.query({"cat", "dog", "bird"}, 5).first, engine.query_exhaustive({"cat", "dog", "bird"}, 5).first);
     }
 }
 

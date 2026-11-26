@@ -1,6 +1,7 @@
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/lexical/index_format.h"
+#include "startorch/lexical/index_reader.h"
 #include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/construct_inverted_blocks.h"
 #include "startorch/lexical/build_index.h"

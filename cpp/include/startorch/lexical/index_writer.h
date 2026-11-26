@@ -1,7 +1,6 @@
 #ifndef INDEX_WRITER_H
 #define INDEX_WRITER_H
 
-#include "startorch/lexical/index_format.h"
 #include "startorch/lexical/index_types.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/utils/file_io.h"

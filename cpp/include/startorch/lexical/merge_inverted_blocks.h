@@ -180,9 +180,10 @@ struct IndexMeta : IndexMetadata {
 };
 
 /**
- * @brief The one way to open an index: read metadata.bin at meta_path, then
- * block_meta.bin next to it. Every reader of an index (QueryEngine,
- * read_term_df_mapping) goes through here.
+ * @brief Open an index's format 2 term metadata: read metadata.bin at
+ * meta_path, then block_meta.bin next to it. Only tests still use it, to
+ * compare format 2 with format 3; the engine reads format 3 through
+ * IndexReader. Goes in lexical_opt's phase 5, with block_meta.bin.
  *
  * Index files are resolved relative to meta_path's own folder: the merge
  * writes metadata into the posting folder itself, and metadata.bin stores no
@@ -191,15 +192,5 @@ struct IndexMeta : IndexMetadata {
  * @param meta_path path to the index's metadata.bin
  */
 IndexMeta load_index(const std::filesystem::path& meta_path);
-
-/**
- * @brief Return every indexed term with its document frequency, sorted by
- * descending df.
- *
- * @param meta_path path to the index's metadata.bin
- */
-std::vector<std::pair<std::string, count_t>> read_term_df_mapping(
-    const std::filesystem::path& meta_path
-);
 
 #endif

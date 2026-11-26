@@ -1,79 +1,78 @@
 /**
  * @file query_engine.cpp
- * 
+ *
  * @brief Query engine for Lexical retrieval
- * 
+ *
  */
 
 #include "startorch/lexical/query_engine.h"
 #include "startorch/lexical/bm25.h"
 #include "startorch/lexical/file_names.h"
-#include "startorch/lexical/merge_inverted_blocks.h"
-#include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/vbe.h"
 #include "startorch/utils/logger.h"
 
-#include <vector>
-#include <format>
-#include <string>
-#include <unordered_map>
-#include <filesystem>
-#include <bit>
-#include <functional>
-#include <queue>
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <format>
+#include <functional>
+#include <queue>
+#include <string>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 
 PostingPointer::PostingPointer(
-    const std::string& _term,
-    const int _block_size,
-    const std::unordered_map<std::string, TermMeta> &term_meta_mapping,
-    const std::unordered_map<unsigned int, SafeFileMmap> &file_index_mapping
-) : term(_term) {
-    // find() is a read under the standard's container data-race rules;
-    // operator[] is not, even when the key exists, so it must not be used here.
-    const auto term_it = term_meta_mapping.find(term);
-    if (term_it == term_meta_mapping.end()) {
+    const IndexReader& index,
+    const index_format::TermRecord& record,
+    const int _block_size
+) :
+    term(index.term_string(record)),
+    block_doc_ids(index.block_doc_ids(record)),
+    block_addrs(index.block_addrs(record)),
+    block_ubs(index.block_ubs(record)),
+    doc_count(record.doc_count),
+    end_addr(record.end_addr),
+    term_ub(record.term_ub),
+    posting_file(&index.posting_file(record.file_index)),
+    block_size(_block_size),
+    cur_block_id(0),
+    deep_block_id(0),
+    cur_addr(block_addrs[0]),
+    doc_id(block_doc_ids[0]),
+    doc_pos(0)
+{
+    // Every block but the last holds exactly block_size postings, and the last
+    // holds 1 to block_size. get_cur_block_size relies on it to know where a
+    // block ends, so a record that breaks it would read past its block.
+    const count_t blocks = block_doc_ids.size();
+    if (block_size <= 0
+        || doc_count <= (blocks - 1) * static_cast<count_t>(block_size)
+        || doc_count > blocks * static_cast<count_t>(block_size)) {
         throw std::runtime_error(std::format(
-            "Unable to initialize PostingPointer: Term {} not found in term_meta_mapping",
-            term
+            "Term {} has {} documents in {} blocks, which does not fit a block size of {}.",
+            term, doc_count, blocks, block_size
         ));
     }
-    term_meta = &term_it->second;
-    auto file_it = file_index_mapping.find(term_meta->file_index);
-    if (file_it == file_index_mapping.end()) {
-        throw std::runtime_error(std::format(
-            "Unable to initialize PostingPointer: file_index {} not found in file_index_mapping",
-            term_meta->file_index
-        ));    
-    }
-    block_size = _block_size;
-    posting_file = &(file_it->second);
-    cur_block_id = 0;
-    deep_block_id = 0;
-    cur_addr = term_meta->block_meta_list[0].start_addr;
-    doc_id = term_meta->block_meta_list[0].doc_id;
-    doc_pos = 0;
 }
 
 int PostingPointer::get_cur_block_size(const count_t block_id) const {
     // A term has at least one block, so size() - 1 cannot wrap. Only the last
     // block can be partial, and it holds at most block_size postings.
-    if (block_id == term_meta->block_meta_list.size() - 1) {
-        return static_cast<int>(term_meta->doc_count - static_cast<count_t>(block_size) * block_id);
+    if (block_id == block_doc_ids.size() - 1) {
+        return static_cast<int>(doc_count - static_cast<count_t>(block_size) * block_id);
     }
     return block_size;
 }
 
 count_t PostingPointer::get_doc_count() const {
-    return term_meta->doc_count;
+    return doc_count;
 }
 
-unsigned long long PostingPointer::get_doc_id() const {
+doc_id_t PostingPointer::get_doc_id() const {
     return doc_id;
 }
 
@@ -82,30 +81,30 @@ count_t PostingPointer::get_shallow_block_id() const {
 }
 
 count_t PostingPointer::get_block_count() const {
-    return term_meta->block_meta_list.size();
+    return block_doc_ids.size();
 }
 
-unsigned long long PostingPointer::get_next_block_doc_id() const {
-    if (cur_block_id + 1 >= term_meta->block_meta_list.size()) {
+doc_id_t PostingPointer::get_next_block_doc_id() const {
+    if (cur_block_id + 1 >= block_doc_ids.size()) {
         return MAX_DOC_ID;
     }
     else {
-        return term_meta->block_meta_list[cur_block_id + 1].doc_id;
+        return block_doc_ids[cur_block_id + 1];
     }
 }
 
-float PostingPointer::get_term_upper_bound() const {
-    return term_meta->term_ub;
+score_t PostingPointer::get_term_upper_bound() const {
+    return term_ub;
 }
 
-float PostingPointer::get_block_upper_bound() const {
-    if (cur_block_id >= term_meta->block_meta_list.size()) {
+score_t PostingPointer::get_block_upper_bound() const {
+    if (cur_block_id >= block_ubs.size()) {
         throw std::runtime_error(std::format(
             "Unable to get block upper_bound: cur_block_id {} exceeded range [0,{}).",
-            cur_block_id, term_meta->block_meta_list.size()
+            cur_block_id, block_ubs.size()
         ));
     }
-    return term_meta->block_meta_list[cur_block_id].block_ub;
+    return block_ubs[cur_block_id];
 }
 
 unsigned int PostingPointer::get_frequency() const {
@@ -121,26 +120,20 @@ unsigned int PostingPointer::get_frequency() const {
 }
 
 // Index of the block that would contain target_doc_id.
-count_t PostingPointer::find_block(const unsigned long long target_doc_id) const {
-    auto it = std::upper_bound(
-        term_meta->block_meta_list.begin(),
-        term_meta->block_meta_list.end(),
-        target_doc_id,
-        [&] (unsigned long long val, const BlockMeta& x) {
-            return val < x.doc_id;
-        }
-    );
+count_t PostingPointer::find_block(const doc_id_t target_doc_id) const {
+    // Reads only the doc-id array: the block bounds and addresses stay untouched.
+    auto it = std::upper_bound(block_doc_ids.begin(), block_doc_ids.end(), target_doc_id);
 
     // A target before the first block would be block -1. Block indexes are
     // unsigned, so catch it here instead of letting it wrap. BMW never asks for
     // it: a cursor only moves forward from a doc it has already reached.
-    if (it == term_meta->block_meta_list.begin()) {
+    if (it == block_doc_ids.begin()) {
         throw std::runtime_error(std::format(
             "Unable to advance PostingPointer: target doc_id {} is before term {}'s first block.",
             target_doc_id, term
         ));
     }
-    count_t new_block = static_cast<count_t>(it - term_meta->block_meta_list.begin()) - 1;
+    count_t new_block = static_cast<count_t>(it - block_doc_ids.begin()) - 1;
 
     // Impossible given how BMW works.
     if (new_block < cur_block_id) {
@@ -153,29 +146,29 @@ count_t PostingPointer::find_block(const unsigned long long target_doc_id) const
     return new_block;
 }
 
-void PostingPointer::next_shallow(const unsigned long long target_doc_id) {
+void PostingPointer::next_shallow(const doc_id_t target_doc_id) {
     cur_block_id = find_block(target_doc_id);
 }
 
-void PostingPointer::next_shallow_deep(const unsigned long long target_doc_id) {
+void PostingPointer::next_shallow_deep(const doc_id_t target_doc_id) {
     count_t new_block = find_block(target_doc_id);
 
     if (new_block > deep_block_id) {
         deep_block_id = new_block;
         cur_block_id = new_block;
-        cur_addr = term_meta->block_meta_list[new_block].start_addr;
-        doc_id = term_meta->block_meta_list[new_block].doc_id;
+        cur_addr = block_addrs[new_block];
+        doc_id = block_doc_ids[new_block];
         doc_pos = 0;
     }
 }
 
-void PostingPointer::next(const unsigned long long target_doc_id) {
+void PostingPointer::next(const doc_id_t target_doc_id) {
     next_shallow_deep(target_doc_id);
 
     if (doc_id >= target_doc_id) {
         return;
     }
-    
+
     unsigned long long delta;
     unsigned int freq;
     cur_addr += read_posting_entry(delta, freq);
@@ -192,14 +185,14 @@ void PostingPointer::next(const unsigned long long target_doc_id) {
     if (doc_id < target_doc_id) {
         ++deep_block_id;
         ++cur_block_id;
-        if (deep_block_id == term_meta->block_meta_list.size()) {
-            cur_addr = term_meta->end_addr;
+        if (deep_block_id == block_doc_ids.size()) {
+            cur_addr = end_addr;
             doc_id = MAX_DOC_ID;
             doc_pos = 0;
         }
         else {
-            cur_addr = term_meta->block_meta_list[deep_block_id].start_addr;
-            doc_id = term_meta->block_meta_list[deep_block_id].doc_id;
+            cur_addr = block_addrs[deep_block_id];
+            doc_id = block_doc_ids[deep_block_id];
             doc_pos = 0;
         }
     }
@@ -254,8 +247,8 @@ int find_pivot(std::vector<PostingPointer>& postings, const float theta) {
 }
 
 bool check_block_max(std::vector<PostingPointer>& postings, const int pivot, const float theta) {
-    unsigned long long doc = postings[pivot].get_doc_id();
-    
+    doc_id_t doc = postings[pivot].get_doc_id();
+
     float running_sum = 0.0;
     int idx = 0;
     while (idx < static_cast<int>(postings.size()) && postings[idx].get_doc_id() <= doc) {
@@ -268,13 +261,21 @@ bool check_block_max(std::vector<PostingPointer>& postings, const int pivot, con
 float evaluate_prefix(
     std::vector<PostingPointer>& postings,
     const int pivot,
-    const std::vector<unsigned int>& doc_len_list,
+    std::span<const doc_len_t> doc_lens,
     const float avgdl,
     const float k1,
     const float b
 ) {
     float running_sum = 0.0;
-    unsigned long long doc = postings[pivot].get_doc_id();
+    doc_id_t doc = postings[pivot].get_doc_id();
+    // Postings are not checked when the index loads, so a doc id past N would
+    // otherwise read beyond doc_len.bin's mapping.
+    if (doc >= doc_lens.size()) {
+        throw std::runtime_error(std::format(
+            "Document {} has no length entry (N = {}): the index is corrupt.",
+            doc, doc_lens.size()
+        ));
+    }
     int idx = 0;
     while (idx <static_cast<int>(postings.size()) && postings[idx].get_doc_id() <= doc) {
         // Prefix of postings has to be tied run of doc_id = doc
@@ -285,10 +286,10 @@ float evaluate_prefix(
             ));
         }
 
-        const count_t N = doc_len_list.size();
+        const count_t N = doc_lens.size();
         const count_t df_t = postings[idx].get_doc_count();
         const unsigned int tf = postings[idx].get_frequency();
-        const float doc_len = doc_len_list[postings[idx].get_doc_id()];
+        const float doc_len = doc_lens[doc];
 
         running_sum += calc_BM25(N, df_t, tf, doc_len, avgdl, k1, b);
         ++idx;
@@ -299,9 +300,9 @@ float evaluate_prefix(
 void advance_prefix(
     std::vector<PostingPointer>& postings,
     const int pivot,
-    const unsigned long long target_doc_id
+    const doc_id_t target_doc_id
 ) {
-    unsigned long long doc = postings[pivot].get_doc_id();
+    doc_id_t doc = postings[pivot].get_doc_id();
     int idx = 0;
     while (idx < static_cast<int>(postings.size()) && postings[idx].get_doc_id() <= doc) {
         // Prefix of postings has to be tied run of doc_id = doc
@@ -318,16 +319,16 @@ void advance_prefix(
     }
 }
 
-unsigned long long get_new_candidate(
+doc_id_t get_new_candidate(
     std::vector<PostingPointer>& postings,
     const int pivot
 ) {
-    unsigned long long doc = postings[pivot].get_doc_id();
+    doc_id_t doc = postings[pivot].get_doc_id();
 
-    unsigned long long target_doc_id = MAX_DOC_ID;
+    doc_id_t target_doc_id = MAX_DOC_ID;
     int idx = 0;
     while (idx < static_cast<int>(postings.size()) && postings[idx].get_doc_id() <= doc) {
-        unsigned long long cand = postings[idx].get_next_block_doc_id();
+        doc_id_t cand = postings[idx].get_next_block_doc_id();
         target_doc_id = std::min(target_doc_id, cand);
         ++idx;
     }
@@ -337,47 +338,24 @@ unsigned long long get_new_candidate(
     return target_doc_id;
 }
 
-QueryEngine::QueryEngine(const fs::path& meta_path) : logger(__FILE_NAME__, Logger::INFO) {
-    logger.log("Initializing QueryEngine...");
-    logger.log("Loading metadata and term_meta_mapping...");
+QueryEngine::QueryEngine(const fs::path& meta_path) :
+    logger(__FILE_NAME__, Logger::INFO),
+    index(meta_path)
+{
+    // avgdl comes from metadata, not recomputed: it must be exactly the value
+    // the merge built the block upper bounds with, or those bounds can
+    // underestimate real scores. N is doc_len.bin's size, which IndexReader
+    // checked against the N the merge recorded.
+    const IndexMetadata& meta = index.metadata();
+    k1 = meta.k1;
+    b = meta.b;
+    avgdl = meta.avgdl;
+    block_size = meta.block_size;
 
-    // avgdl comes from metadata, not recomputed: it must be exactly the
-    // value merge_inverted_blocks built the block upper bounds with, or
-    // those bounds can underestimate real scores.
-    IndexMeta index = load_index(meta_path);
-    in_path = index.posting_dir;
-    k1 = index.k1;
-    b = index.b;
-    avgdl = index.avgdl;
-    block_size = index.block_size;
-    split_size = index.split_size;
-
-    logger.log("Finished loading metadata and term_meta_mapping, loading doc_len_list...");
-
-    read_doc_len_list(in_path / file_names::DOC_LEN_LIST, doc_len_list);
-    // IDF uses doc_len_list.size() as N; the build recorded the N it computed
-    // the block upper bounds with. If they differ, the bounds are not bounds.
-    if (doc_len_list.size() != index.n_docs) {
-        throw std::runtime_error(std::format(
-            "{} records N = {}, but {} gives {}. The index files do not belong together. Rebuild the index.",
-            meta_path.string(), index.n_docs, (in_path / file_names::DOC_LEN_LIST).string(), doc_len_list.size()
-        ));
-    }
-
-    logger.log("Finished loading doc_len_list. Opening posting files...");
-
-    for (auto& [term, metadata] : index.terms) {
-        unsigned int file_index = metadata.file_index;
-        term_meta_mapping.emplace(std::move(term), std::move(metadata));
-
-        if (file_index_mapping.find(file_index) == file_index_mapping.end()) {
-            file_index_mapping.emplace(
-                file_index,
-                in_path / file_names::posting_file_name(file_index)
-            );
-        }
-    }
-    logger.log("Finished opening posting files. QueryEngine ready.");
+    logger.log(std::format(
+        "QueryEngine ready: {} terms, {} blocks, {} documents, {} posting files.",
+        meta.term_count, meta.block_count, meta.n_docs, meta.posting_file_count
+    ));
 }
 
 std::pair<QueryResult, QueryElapsed> QueryEngine::query(
@@ -410,6 +388,7 @@ QueryResult QueryEngine::search(
 ) const {
     std::vector<PostingPointer> postings = open_postings(raw_terms);
     TopK top_k = make_top_k(k);
+    const std::span<const doc_len_t> doc_lens = index.doc_lens();
 
     for (unsigned long long epoch = 0; epoch < (1LL<<32); epoch++) {
         sort_posting(postings);
@@ -418,7 +397,7 @@ QueryResult QueryEngine::search(
         int pivot = find_pivot(postings, theta);
 
         if (pivot == static_cast<int>(postings.size())) break;
-        unsigned long long doc = postings[pivot].get_doc_id();
+        doc_id_t doc = postings[pivot].get_doc_id();
         if (doc == MAX_DOC_ID) break;
 
         for (int idx = 0; idx < pivot; idx++) {
@@ -431,7 +410,7 @@ QueryResult QueryEngine::search(
                 float score = evaluate_prefix(
                     postings,
                     pivot,
-                    doc_len_list,
+                    doc_lens,
                     avgdl,
                     k1,
                     b
@@ -448,13 +427,13 @@ QueryResult QueryEngine::search(
             }
             else {
                 // std::less: only cursors lagging behind the pivot doc move, up to doc itself.
-                advance_one(postings, pivot, doc_len_list.size(), doc, std::less<>{});
+                advance_one(postings, pivot, doc_lens.size(), doc, std::less<>{});
             }
         }
         else {
-            unsigned long long target_doc_id = get_new_candidate(postings, pivot);
+            doc_id_t target_doc_id = get_new_candidate(postings, pivot);
             // std::less_equal: no doc before target_doc_id can beat theta, so the pivot's run may skip too.
-            advance_one(postings, pivot, doc_len_list.size(), target_doc_id, std::less_equal<>{});
+            advance_one(postings, pivot, doc_lens.size(), target_doc_id, std::less_equal<>{});
         }
     }
     return drain_top_k(top_k);
@@ -466,17 +445,18 @@ QueryResult QueryEngine::search_exhaustive(
 ) const {
     std::vector<PostingPointer> postings = open_postings(raw_terms);
     TopK top_k = make_top_k(k);
+    const std::span<const doc_len_t> doc_lens = index.doc_lens();
 
     for (unsigned long long epoch = 0; epoch < (1LL<<32); epoch++) {
         sort_posting(postings);
 
         if (postings.empty() || postings.front().get_doc_id() == MAX_DOC_ID) break;
-        unsigned long long doc = postings.front().get_doc_id();
+        doc_id_t doc = postings.front().get_doc_id();
 
         float score = evaluate_prefix(
             postings,
             0,
-            doc_len_list,
+            doc_lens,
             avgdl,
             k1,
             b
@@ -492,14 +472,13 @@ QueryResult QueryEngine::search_exhaustive(
     return drain_top_k(top_k);
 }
 
-// One cursor per query term; terms not in the index are dropped.
+// One cursor per query term; terms not in the index are dropped. Each term is
+// looked up once, and the cursor reads the record the lookup found.
 std::vector<PostingPointer> QueryEngine::open_postings(const std::vector<std::string>& raw_terms) const {
     std::vector<PostingPointer> postings;
     for (const auto& term : raw_terms) {
-        if (term_meta_mapping.find(term) != term_meta_mapping.end()) {
-            postings.push_back(PostingPointer(
-                term, block_size, term_meta_mapping, file_index_mapping
-            ));
+        if (const index_format::TermRecord* record = index.find_term(term)) {
+            postings.emplace_back(index, *record, block_size);
         }
     }
     return postings;
@@ -508,7 +487,7 @@ std::vector<PostingPointer> QueryEngine::open_postings(const std::vector<std::st
 // Min-heap seeded with k sentinels (score -1), so top() is theta from the start.
 QueryEngine::TopK QueryEngine::make_top_k(const int k) {
     TopK top_k;
-    for (int i = 0; i < k; i++) top_k.push(std::make_pair(-1, MAX_DOC_ID));
+    for (int i = 0; i < k; i++) top_k.push(std::make_pair(-1.0f, MAX_DOC_ID));
     return top_k;
 }
 

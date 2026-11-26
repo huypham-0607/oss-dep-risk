@@ -1,4 +1,5 @@
 #include "startorch/lexical/index_writer.h"
+#include "startorch/lexical/index_format.h"
 #include "startorch/lexical/file_names.h"
 
 #include <algorithm>

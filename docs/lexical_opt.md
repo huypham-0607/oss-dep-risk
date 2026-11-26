@@ -481,6 +481,20 @@ changed, for the user to review and commit.
     format 2 writers.
   - **The order check found invalid test fixtures.** `query_engine_tests.cpp` wrote partial blocks with terms out
     of order, which real SPIMI output never has and the merge cannot handle. Its helper now sorts them.
+  - Committed as `94a0b33`.
+- **Phase 4: implemented 2026-11-26, awaiting review.** `ctest` 241/241 (25 new), `uv run pytest` 147 passed, 20
+  skipped. The concurrency and reader tests are clean under ThreadSanitizer.
+  - **`IndexReader`** (`index_reader.h/.cpp`) maps the six data files and the posting files. At load it checks
+    every header and count against `metadata.bin`, and the sentinel; `find_term` checks the one record it returns
+    (block range, posting file, addresses, string range). The engine reads format 3 only, and `read_term_df_mapping`
+    moved here (now a stable sort: equal-df terms stay in byte order, so the output is reproducible).
+  - **The last posting file can be empty:** the merge starts a new file after writing a term, so a split right
+    after the last term leaves an empty file. The reader allows it, and rejects any term that points into it. The
+    split logic is unchanged, because changing it would change the posting files.
+  - **Checked on real data, without touching `/data`:** MS MARCO built as format 3 into `python/.tmp/phase4_check/`
+    from the existing token stream (42 s). All 1,000 dev queries return the same top 10 as the format 2 baseline
+    (§5.4), in the same order. It loads in 30 ms (format 2: 0.5 s), and after the queries the whole process holds
+    0.09 GiB of heap. Both posting files are byte-identical to `/data`'s, which the rollback copy relies on.
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

@@ -710,30 +710,3 @@ IndexMeta load_index(const fs::path& meta_path) {
     index.terms = read_block_meta_file(index.posting_dir / file_names::BLOCK_META);
     return index;
 }
-
-std::vector<std::pair<std::string, count_t>> read_term_df_mapping (
-    const fs::path& meta_path
-) {
-    Logger logger(__FILE_NAME__, Logger::INFO);
-
-    logger.log(std::format("Fetching TermMeta from {}.", meta_path.string()));
-    IndexMeta index = load_index(meta_path);
-    logger.log(std::format("Finished fetching TermMeta from {}.", meta_path.string()));
-
-    std::vector<std::pair<std::string, count_t>> results;
-    results.reserve(index.terms.size());
-    for (auto& [term, metadata] : index.terms) {
-        results.emplace_back(std::move(term), metadata.doc_count);
-    }
-
-    logger.log(std::format("Sorting (term, df) mapping..."));
-
-    std::sort(results.begin(), results.end(), [&] (
-        const std::pair<std::string, count_t>& a, const std::pair<std::string, count_t>& b) {
-            return a.second > b.second;
-        }
-    );
-    logger.log(std::format("Finished sorting (term, df) mapping."));
-
-    return results;
-}
