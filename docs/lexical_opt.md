@@ -4,12 +4,14 @@ Two changes to the lexical side, planned together:
 
 - **A. Index metadata out of the heap.** The query engine stops parsing its term metadata and document lengths
   into the heap. It serves them straight from flat, memory-mapped files instead, with 64-bit ids, counts and
-  addresses.
+  addresses. The build writes these files directly.
 - **B. The doc-id lookup without a signed 32-bit column.** The lookup drops its `mapped_id` column, which is the
   nearest overflow limit in the system.
 
-Status: proposed, not started. Written 2026-11-24, updated 2026-11-26. All counts below were measured on the
-full-en index (345,897,793 documents). Sizes marked "estimate" are not measured yet.
+Status: design complete, implementation plan agreed (§7), implementation not started. Work happens on the
+`lexical-opt` branch. Written 2026-11-24, updated 2026-11-26.
+All counts below were measured on the full-en index (345,897,793 documents). Sizes marked "estimate" are not
+measured yet.
 
 **Why now.** Startorch is moving to a self-hosted Dell OptiPlex 7060 Micro: 16 GB of RAM, shared with other
 projects. Today the engine holds 6.7 GiB of heap for as long as it runs, and peaks at 8.7 GiB while loading. On
@@ -28,10 +30,22 @@ posting files depend on.
 | Term and block metadata | 5.3 GiB of heap | 2.87 GiB of files, paged in on demand |
 | Document lengths | 1.29 GiB of heap | 0.64 GiB file, paged in on demand |
 | Doc-id lookup | 3.87 GiB file, signed 32-bit `mapped_id` | 2.58 GiB file, no `mapped_id` column |
+| Merge memory during a build | Holds every term's metadata until the end | One term at a time |
 | Posting files (44.4 GiB) | memory-mapped | unchanged |
-| Search results | — | identical, down to the float score |
 
-The posting files do not change. So change A is a converter plus engine changes, not a full index rebuild.
+There is no converter. The build writes the new files directly, and every existing index is rebuilt.
+
+### Decisions (2026-11-26)
+
+1. **The build writes version 3 directly** (§3.6). No converter, no intermediate files.
+2. **Rebuild every index from scratch,** tokenizer included, so the doc-id lookup is regenerated with it (§4).
+   Overwriting the current index in place is fine, after a rollback copy to `posting/full-en-cached/` (§3.7).
+3. **Tests first.** A comprehensive test suite passes before any real index is rebuilt (§5).
+4. **Term and block counts live in `metadata.bin`,** written last, so it also marks a finished build (§3.2).
+5. **The writer checks sorted order,** and a separate verifier checks a finished index (§5.2).
+6. **No strict old-vs-new comparison.** The gate is that all tests pass and search behaves as expected, with
+   MS MARCO MRR@10 as the measurable check (§5.3).
+7. **The engine reads version 3 only.** Rollback is the previous commit plus the rollback copy.
 
 ## 2. Where the memory goes today
 
@@ -127,6 +141,7 @@ Add a `static_assert` on the size and alignment of each record, so a layout chan
 | `block_addrs.bin` | Each block's start address, same order | `addr_t`, 8 bytes | 0.70 GiB |
 | `block_ubs.bin` | Each block's upper bound, same order | `score_t`, 4 bytes | 0.35 GiB |
 | `doc_len.bin` | One length per document id, dense | `doc_len_t`, 2 bytes | 0.64 GiB |
+| `metadata.bin` | Parameters and counts (below) | — | bytes |
 | **Total** | | | **3.51 GiB** |
 
 **Term record** (`term_index.bin`), 40 bytes with no padding:
@@ -141,8 +156,8 @@ Add a `static_assert` on the size and alignment of each record, so a layout chan
 | `string_length` | `term_len_t` | |
 | `file_index` | `file_index_t` | |
 
-A term's block count is the next record's `first_block` minus its own, so it is not stored. Add one sentinel
-record at the end to make that work for the last term.
+A term's block count is the next record's `first_block` minus its own, so it is not stored. One sentinel record
+at the end makes that work for the last term.
 
 **Blocks as three arrays, not one array of structs.**
 - **No padding.** A struct of two 8-byte values and a `float` pads to 24 bytes. Three arrays use 20 bytes per
@@ -152,21 +167,26 @@ record at the end to make that work for the last term.
 
 **Document lengths** (`doc_len.bin`): one length per document id, 0 for the 196,626 documents with no tokens.
 
-**Each file gets a small header:** a magic number, the format version, the element size, and the element count.
-The engine checks each file's size against its header at load. This catches a truncated copy, which matters now
-that the index is copied between machines. The element size also catches a mismatch if a type in
-`index_types.h` changes without the files being converted.
+**File headers.** Each data file starts with a magic number, the format version, and the element size, padded to
+a multiple of 8 bytes. The element size catches a mismatch if a type in `index_types.h` changes without a rebuild.
+
+**`metadata.bin` holds the counts,** because a streaming writer only knows them at the end: the format version,
+`k1`, `b`, `avgdl`, `N`, the block size, the split size, the term count and the block count. The engine checks
+every data file's size against its header and these counts at load, which also catches a truncated copy.
+
+**`metadata.bin` is written last,** so it marks a finished build. The engine refuses a folder without it, or with
+a different format version, so a crashed build can never be loaded half-written.
 
 Today the same data takes 6.6 GiB of heap. These 3.51 GiB are files, read into RAM only as queries touch them.
 For the most common term, the block data a query can touch is about 42 MB.
 
 ### 3.3 Two values that must not change
 
-The BM25 scores stay identical only if these match today's values exactly:
+The BM25 scores stay the same only if these keep today's definitions:
 
 - **`N`, the document count for IDF.** Today it is `doc_len_list.size()`, which is the largest document id with
-  a length entry, plus 1: **345,897,793**. Store it explicitly in the metadata. Don't recompute it from a file
-  size or a count of non-empty documents; both give different numbers.
+  a length entry, plus 1: **345,897,793** on full-en. Write it explicitly to `metadata.bin`. Don't recompute it
+  from a file size or a count of non-empty documents; both give different numbers.
 - **`avgdl`** is already stored in the metadata, and stays as it is.
 
 ### 3.4 Term lookup
@@ -174,6 +194,9 @@ The BM25 scores stay identical only if these match today's values exactly:
 **Binary search** over the sorted term records: about 25 comparisons for 24.7M terms. The first few levels are
 shared by every query, so they stay cached. A cold lookup costs a handful of page faults, which is a few hundred
 microseconds on an NVMe drive.
+
+**The comparison is byte order,** as `memcmp` and `std::string` compare. The merge produces terms in exactly this
+order (§3.6). Never compare with a locale (`strcoll`).
 
 Options, if cold lookups turn out slow on the OptiPlex:
 
@@ -188,7 +211,8 @@ Start with plain binary search and measure.
 - **`QueryEngine`** owns the six mappings (with `SafeFileMmap`) and keeps `std::span` views over them. The
   `unordered_map` and both vectors go away.
 - **A lookup function** returns a pointer to the term's record, or `nullptr` for an unknown term. It only reads,
-  so it is safe to call from several threads, like the rest of the query path.
+  so it is safe to call from several threads, like the rest of the query path. `open_postings` passes that
+  pointer to `PostingPointer`, so each term is looked up once, not twice as today.
 - **`PostingPointer`** holds a pointer to the term record and three spans, one per block array, sliced to its
   term's blocks. They replace `const TermMeta*`. Every `term_meta->block_meta_list[i].doc_id` becomes
   `block_doc_ids[i]`, and likewise for addresses and bounds.
@@ -210,19 +234,66 @@ Start with plain binary search and measure.
 **Alignment and byte order.** `mmap` returns page-aligned memory, and every header is padded to a multiple of 8
 bytes, so naturally aligned elements can be read through a pointer. Both machines are little-endian x86-64.
 
-### 3.6 Building version 3 files
+### 3.6 The build writes version 3 directly
 
-1. **A converter** reads today's `block_meta.bin` and `doc_len_list.bin`, and writes the six new files. It sorts
-   the 24.7M terms in RAM, which is fine on the workstation. Run it on every existing index: msmarco, math-en and
-   full-en.
-2. **Later, the merge writes version 3 directly,** and the old reader can go.
+**Where the old files came from.** `build_index` runs the SPIMI pass, during which `DocLenCounter` counts each
+document's tokens into a dense in-RAM array. `DocLenCounter::write` then writes `doc_len_list.bin`. The merge
+collects every term's metadata in `term_meta_mapping`, and `write_block_meta_file` dumps it once at the end.
 
-**Write the output to a new index folder.** The current index stays as the rollback. The engine finds posting
-files next to `metadata.bin`, so the new folder needs them too: copy them, or use **relative** symlinks.
-Absolute symlinks break inside the Docker container, which only sees the mounted folder.
+**Why direct writing works.** The merge takes the next term from a min-heap of `(term, stream)` pairs ordered
+with `std::greater`, so it processes terms in **ascending byte order**. That is the order `term_index.bin` needs.
+When a term is finished, its record is complete: its blocks, `term_ub`, `end_addr`, `doc_count` and
+`file_index`. So each term is appended the moment it is written, with no sort and no in-RAM map.
 
-**Version check.** Bump `METADATA_FORMAT_VERSION` from 2 to 3. The engine already refuses a mismatched version
-with a clear error.
+```text
+build_index
+├── SPIMI pass, counting document lengths            (unchanged)
+├── DocLenCounter → doc_len.bin                      dense 16-bit lengths; fails above 65,535
+└── merge, one term at a time, already in byte order
+      ├── postings → posting_NNNN.bin                (unchanged; file splitting stays here)
+      └── finished term → index writer
+            ├── term bytes  → term_strings.bin
+            ├── blocks      → block_doc_ids / block_addrs / block_ubs.bin
+            └── term record → term_index.bin         first_block = the running block count
+end: the sentinel record, then metadata.bin with every count
+```
+
+- **An index writer object** owns the five term and block files. `build_posting_list` hands it one finished term
+  instead of filling `TermMeta` in a map. Splitting posting files stays in the merge loop, because that is where
+  `file_index` and `end_addr` are decided. The largest term has 2.1M blocks, about 42 MB, buffered for that one
+  term only.
+- **The writer checks the order.** Each term must be strictly greater than the previous one, in byte order, or
+  the build fails. It depends on every partial block being sorted, which holds today but was never checked.
+- **`term_meta_mapping` goes away,** so the merge no longer holds every term's metadata until the end.
+
+**What happens to the old functions:**
+
+| Function | Becomes |
+|---|---|
+| `write_block_meta_file`, `DocLenCounter::write` (old format) | The version 3 writers |
+| `read_block_meta_file`, `read_doc_len_list` | The version 3 readers |
+| `load_index`, `read_term_df_mapping` (used by the benchmark's query generator) | Ported to version 3 |
+| The `merge_inverted_blocks(in_dir, out_dir, params)` wrapper and `construct_doc_len_list`'s separate pass | Only tests use them. Port the wrapper, or rewrite those tests to call `build_index` on fixtures. |
+
+**Version check.** Bump `METADATA_FORMAT_VERSION` from 2 to 3. The engine reads version 3 only.
+
+### 3.7 Rebuilding the indexes
+
+Only after the whole test suite passes (§5). Order: msmarco, then math-en, then full-en.
+
+1. **Rollback copy.** Copy today's metadata files and lookup to `/data/scholar_rank/posting/full-en-cached/`:
+   `posting/block_meta.bin`, `posting/doc_len_list.bin`, `posting/doc_len_meta.bin`, `posting/metadata.bin`,
+   `posting/metadata.txt`, and `lookup/doc_id_lookup.bin`. About 7.6 GiB. The posting files come out the same
+   either way, so they are not copied. To roll back, check out the previous commit and copy these files back.
+2. **Rebuild with the existing command:** `startorch build-posting --profile <name>`. It reruns the tokenizer,
+   which writes the new lookup (§4) and a fresh token stream, then runs `build_index`, which writes version 3.
+   It overwrites the partial blocks and the index in place.
+3. **Run the verifier** (§5.2) on the result, then the checks in §5.3.
+
+**An optional `build-index` command,** for later. It would run only `build_index` from an existing token stream,
+which skips the tokenizer when only the index format changes. If added, it must check its inputs **before
+deleting anything**: fail if the token stream folder is missing, or has no `token_*.bin` files. Otherwise a wrong
+path would delete the current index and then fail.
 
 ## 4. Change B: the doc-id lookup
 
@@ -245,40 +316,106 @@ just the sorted raw ids, one `int64` each, and a document's mapped id is its pos
 
 **Changes, all in Python:**
 
-- `doc_id_lookup.py` defines the new layout. `raw_ids(mapped)` indexes the array; `mapped_ids(raw)` runs
-  `np.searchsorted` on the mapped file itself.
-- The tokenizer writes raw ids only. It already checks that they are unique and sorted.
-- **Use a new file name and a header,** for example `doc_ids.bin` with a magic number, version and count. The old
-  and new formats can have sizes divisible by both 8 and 12, so the size check alone cannot tell them apart. The
-  name comes from `[files] lookup` in `project-config.toml`.
-- **A converter** reads the old file, checks that **every** `mapped_id` equals its position (not only a
-  sample), and writes the new one.
+- **The tokenizer writes the new format directly.** In `build_doc_id_lookup`, the record writer becomes the raw
+  ids themselves, after a header. It already checks that they are unique and sorted.
+- **`doc_id_lookup.py`** defines the new layout. `raw_ids(mapped)` indexes the array; `mapped_ids(raw)` runs
+  `np.searchsorted` on the mapped file itself. `Searcher` only calls `raw_ids`, which keeps its signature.
+- **A new file name and a header,** for example `doc_ids.bin` with a magic number, version and count. The old
+  and new formats can have sizes divisible by both 8 and 12, so the size alone cannot tell them apart. The name
+  comes from `[files] lookup` in `project-config.toml`.
+- **No converter.** Existing lookups are regenerated by rerunning the tokenizer (§3.7). The lookup and the token
+  stream then come from the same run, so they agree by construction.
 
 PageRank also relies on this layout: its per-document scores are stored by mapped id, which is the position in
 this file.
 
 ## 5. Verification
 
-- **Identical results, not just similar.** On msmarco and math-en, the same queries must return the same
-  documents in the same order, with the same float scores. The arithmetic does not change: same `N`, same
-  `avgdl`, same lengths, same traversal order. Any difference is a bug.
-- **MS MARCO quality:** MRR@10 stays at 0.19248.
-- **Existing tests:** `ctest`, including the ThreadSanitizer run of `QueryEngineConcurrencyTest`, and
-  `uv run pytest`.
-- **New tests, change A:**
-  - an unknown term, the first and last term in sorted order, and the term with the most blocks;
+### 5.1 The test suite, before any real rebuild
+
+Everything below passes on fixture indexes before §3.7 starts.
+
+- **Existing tests,** ported to version 3: `ctest`, including the ThreadSanitizer run of
+  `QueryEngineConcurrencyTest`, and `uv run pytest`.
+- **Writers:**
+  - a small index built end to end with `build_index`, then searched, with known results;
+  - terms come out in byte order, including non-ASCII terms;
+  - the sentinel record, and `first_block` across terms;
   - a document with no tokens has length 0;
-  - a truncated file, a wrong header, or a wrong element size fails at load with a clear error;
-  - a document longer than 65,535 tokens fails the build.
-- **New tests, change B:**
-  - the converted lookup maps every raw id to the same mapped id as the old one;
+  - a document longer than 65,535 tokens fails the build;
+  - a term out of order fails the build.
+- **Readers and the engine:**
+  - an unknown term, the first and last term in sorted order, and the term with the most blocks;
+  - a folder without `metadata.bin`, a wrong format version, a wrong header, a wrong element size, or a
+    truncated file each fail at load with a clear error;
+  - searches return the same results as an exhaustive search on the fixture.
+- **The lookup:**
+  - the tokenizer writes the new format, and `DocIdLookup` round-trips every id;
   - the old format is rejected with a clear error;
   - an unknown raw id raises `KeyError`, as today.
-- **Measure before and after,** on the OptiPlex itself:
+- **The verifier** reports a correct fixture as valid, and catches each deliberately broken fixture.
+
+### 5.2 The verifier
+
+A separate check of a finished index, run after every build and after every copy to another machine, such as
+the OptiPlex. It checks:
+
+- every file's size matches its header and the counts in `metadata.bin`;
+- terms are strictly increasing in byte order;
+- `first_block` never decreases, and the sentinel equals the total block count;
+- within each term, block doc ids increase, and all are below `N`;
+- every address lies within its posting file's size;
+- each `term_ub` is at least every block bound of its term;
+- the document-length count equals `N`.
+
+### 5.3 After each rebuild
+
+- The verifier passes.
+- `uv run pytest` passes against the rebuilt msmarco index.
+- **MS MARCO quality:** MRR@10 stays at about 0.19248, and Recall@1000 at about 0.8778. The scoring arithmetic
+  does not change, so any real drop points to a bug.
+- A handful of full-en queries return sensible results through the site.
+- **Measure, on the OptiPlex itself:**
   - `RssAnon` (heap) and `RssFile` (mapped files) from `/proc/self/status`, after the load and after a query set;
   - load time;
   - first-query (cold) and repeated (warm) latency. To get a cold cache without rebooting, evict the files with
     `vmtouch -e`, or run `echo 3 > /proc/sys/vm/drop_caches` as root.
+
+A strict old-versus-new comparison is not required.
+
+### 5.4 Baseline: format 2, measured 2026-11-26
+
+Measured on the workstation (Core Ultra 7 255HX, 30 GB, NVMe) at commit `eda0cda`, before any change, with the
+one-off script `python/.tmp/lexical_baseline/engine_profile.py`. Raw results are next to it, in `format2/`. Rerun
+the same script after the rebuild for the format 3 numbers.
+
+**Method.** Each query set runs in its own process: evict the index files from the page cache
+(`posix_fadvise`), load the `Searcher`, tokenize the queries, evict again, then one cold pass at k=10, three warm
+passes at k=10 and three at k=100. Latency is the C++ search time; warm figures are the median of the three
+passes. msmarco uses the first 1,000 dev queries; each full-en set uses its first 200 queries.
+
+**Loading full-en** (five samples): 14.2 to 15.0 s; heap (`RssAnon`) 6.65 GiB afterwards; peak (`VmHWM`)
+8.74 GiB. msmarco: 0.5 s, 0.35 GiB.
+
+| Query set | Cold k=10 p50 / p95 | Warm k=10 p50 / p95 / p99 | Warm k=100 p50 / p95 / p99 | Posting pages mapped at the end |
+|---|---|---|---|---|
+| msmarco, dev | 2.45 / 18.2 ms | 1.91 / 16.8 / 35.8 ms | 3.77 / 27.2 / 53.1 ms | 0.76 GiB |
+| full-en, short random | 3.16 / 6.2 ms | 0.00 / 0.0 / 0.2 ms | 0.01 / 0.1 / 0.2 ms | 0.18 GiB |
+| full-en, random | 4.96 / 11.8 ms | 0.01 / 0.2 / 0.4 ms | 0.01 / 0.2 / 1.1 ms | 0.57 GiB |
+| full-en, rare | 3.52 / 10.0 ms | 0.00 / 0.0 / 0.0 ms | 0.01 / 0.0 / 0.0 ms | 0.25 GiB |
+| full-en, common | 7.82 / 19.3 ms | 0.92 / 6.2 / 14.6 ms | 1.88 / 8.4 / 20.0 ms | 1.03 GiB |
+| full-en, very common | 778 / 1,881 ms | 766 / 1,819 / 2,425 ms | 843 / 2,007 / 3,001 ms | 15.5 GiB |
+
+What the numbers say:
+- **The random and rare sets are lookup-bound.** Their terms mostly appear in one document, so a warm search
+  takes microseconds, and a cold one costs 3 to 5 ms of page faults. These are the sets most sensitive to
+  Change A, which moves term lookup from a heap hash table to memory-mapped files.
+- **The very common set is posting-bound.** It needs 0.77 s at p50 and up to 3.9 s, and its 200 queries map
+  15.5 GiB of posting pages, about as much as the OptiPlex's whole RAM. Change A does not change the posting
+  files, so this set should barely move. It also shows why the memory cap needs measuring (§7): a workload of very
+  common terms cannot keep its working set in RAM on a 16 GB machine.
+- **Cold searches today are cheap,** because the term map and lengths are already in the heap; only posting and
+  lookup pages fault in. After Change A, the term dictionary, block arrays and lengths fault in too.
 
 ## 6. Trade-offs
 
@@ -291,19 +428,54 @@ this file.
   well below today's 10g.
 - **64-bit costs disk, not RAM.** It adds about 1.1 GiB of files compared with 32-bit fields, and doubles the
   bytes a query reads from the doc-id and address arrays. For the most common term, that is still about 42 MB.
-- **A format change.** Every index must be converted before the new engine can read it.
-- **The merge still uses a lot of RAM.** It builds the full map while writing the index. That runs on the
-  workstation, so it is acceptable.
+- **Every index must be rebuilt,** tokenizer included. The full-en tokenizer and build time is not on record.
+- **Rollback needs the copy.** The new engine cannot read the old format. The copy in `posting/full-en-cached/`
+  plus the previous commit is the way back.
 
-## 7. Order of work
+## 7. Implementation plan
 
-1. Add `index_types.h`, and widen the engine's narrow types (§3.5). Results must not change.
-2. Change B: the new lookup format and its converter. It is small, Python only, and independent of the rest.
-3. Write the change A converter, and test it on a small fixture index.
-4. Change the engine to read version 3 behind the same `QueryEngine` interface.
-5. Verify on math-en and msmarco (§5), then on full-en.
-6. Make the merge write version 3 directly, and remove the old reader.
-7. Deploy: copy the new index folder, then lower `mem_limit` in `compose.yaml`.
+Agreed 2026-11-26. All work is on the `lexical-opt` branch. Claude implements each phase; the user reviews and
+commits it before the next phase starts.
+
+**Every phase ends with:** `ctest` and `uv run pytest` green, the `.so` rebuilt, and a short summary of what
+changed, for the user to review and commit.
+
+**Baseline before phase 1:** `ctest` 198/198, `uv run pytest` 94 passed (2026-11-26).
+
+**Progress.**
+- **Phase 1: implemented 2026-11-26, awaiting review.** `ctest` 200/200, `uv run pytest` 151 passed (57 new
+  fixture tests). Format 2 is unchanged, and the msmarco `index` tests still pass against `/data`.
+
+| Phase | What | Main files | Tests added or changed |
+|---|---|---|---|
+| **1. Types and an end-to-end fixture** | `index_types.h`; widen `doc_count`, `df_t`, `min_df`, `get_doc_count()` and the `int` block indexes. No format change. A tiny corpus that the tests run through the tokenizer, `build_index`, `Searcher` and the API, in a temporary folder. | `index_types.h` (new), `merge_inverted_blocks.h`, `query_engine.h/.cpp`, `python/tests/` | Existing tests unchanged. A test with `N` above 2³² to prove nothing wraps. Fixture-based versions of what the `index` tests cover. A clearer skip message for the `index` tests. |
+| **2. Lookup (Change B)** | The new lookup format with a header; the tokenizer writes it; `DocIdLookup` reads it; a new file name in `project-config.toml` | `doc_id_lookup.py`, `tokenizer.py`, `project-config.toml` | Rewrite `test_doc_id_lookup.py`; the old format is rejected; update the golden path in `test_package.py` |
+| **3. Writers** | `index_format.h` (magic numbers, file headers, the 40-byte term record, `static_assert`s); an index writer object; the merge streams terms to it; `DocLenCounter` writes `doc_len.bin`; metadata version 3 with the counts | `index_format.h`, `index_writer.h/.cpp` (new), `merge_inverted_blocks.cpp`, `construct_doc_len_list.cpp`, `build_index.cpp`, `file_names.h` | New `index_writer_tests.cpp`: byte order, the sentinel, `first_block`, the 65,535 length limit, an out-of-order term |
+| **4. Readers and the engine** | Map the six files and validate them against their headers and `metadata.bin`; binary-search term lookup; `PostingPointer` on spans; port `QueryEngine` and `read_term_df_mapping` | `index_reader.h/.cpp` (new), `query_engine.h/.cpp`, `bindings.cpp`, `startorch_cpp.pyi` | Port `query_engine_tests.cpp`; load failures (no `metadata.bin`, wrong version, header, element size, truncated file); BMW against exhaustive on fixtures; the concurrency test |
+| **5. Clean-up** | Port the merge wrapper; delete the old readers and writers and their constants | `merge_inverted_blocks.*`, `construct_doc_len_list.*`, tests | Port `merge_inverted_blocks_tests.cpp` and `construct_doc_len_list_tests.cpp` |
+| **6. Verifier** | `verify_index` in C++ (fast over 94M blocks), bound to Python, plus `startorch verify-index --profile` | `index_verifier.cpp` (new), `bindings.cpp`, `cli.py` | One valid fixture, and one broken fixture per check (§5.2) |
+| **7. Hand-over** | Update the docs, then the rebuild steps for the user to run (§3.7): the rollback copy, msmarco and its MRR@10, math-en, full-en, the verifier on each | `lexical_opt.md`, `CLAUDE.md` | The `index` tests and MRR@10 after the msmarco rebuild |
+
+**The `index` tests and the fixture.** The `index` tests read the msmarco index under `/data`, and skip when its
+metadata or lookup file is missing. From phase 2 on, the lookup file name changes, so they skip until the user
+rebuilds msmarco. The fixture from phase 1 covers the same code paths on a tiny index built during the test run,
+so that coverage never drops. The skip message says why the tests are skipped.
+
+**About 40% of the work is porting tests.** `merge_inverted_blocks_tests.cpp` and `query_engine_tests.cpp`
+reference the old structures about 100 times between them, so phases 4 and 5 are the largest.
+
+**After the rebuild:** deploy by copying the new index folder, then lower `mem_limit` in `compose.yaml`.
+
+**Note: setting the memory cap.** At its `mem_limit`, a container's kernel drops the least recently used clean
+file pages and re-reads them from disk when needed. It can never drop heap: without swap, heap over the limit
+means an out-of-memory kill. Today the heap (6.7 GiB, 8.7 GiB peak) leaves little room to control. After Change A
+nearly all of the engine's memory is file-backed, so the cap becomes a real quota.
+- **Measure, don't guess.** Rerun the baseline bench (`python/.tmp/lexical_baseline/engine_profile.py`) and read
+  the warm working set: `RssFile` and the cached bytes after the warm passes. On the OptiPlex, try a few limits,
+  for example 3, 4 and 6 GiB, and set it a little above the point where warm latency jumps.
+- **`memswap_limit` equal to `mem_limit`,** as now, so the heap never goes to swap.
+- **`mem_reservation`** of 1 to 2 GiB (cgroup v2's `memory.low`), so the kernel reclaims from Startorch last when
+  other projects on the box need memory.
 
 ## 8. Open questions
 
@@ -315,3 +487,4 @@ this file.
   lossless. Not part of this plan.
 - **`madvise` hints** (`MADV_RANDOM` for the dictionary and blocks). The default read-ahead may help or hurt.
   Measure before setting them.
+- **The optional `build-index` command** (§3.7): add it when an index-only rebuild is first needed.

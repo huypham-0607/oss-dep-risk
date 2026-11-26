@@ -525,7 +525,7 @@ namespace MergeInvertedBlocksTest {
 
         auto mapping = read_term_df_mapping(merge_dir / file_names::METADATA_BIN);
 
-        std::vector<std::pair<std::string, unsigned int>> expected = {{"bbb", 3}, {"ccc", 2}, {"aaa", 1}};
+        std::vector<std::pair<std::string, count_t>> expected = {{"bbb", 3}, {"ccc", 2}, {"aaa", 1}};
         EXPECT_EQ(mapping, expected);
     }
 

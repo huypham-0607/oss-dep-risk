@@ -1,6 +1,8 @@
 #ifndef BM25_H
 #define BM25_H
 
+#include "startorch/lexical/index_types.h"
+
 /**
  * @brief BM25 tf/doc-length saturation term only - the (k1+1)tf /
  * (k1*((1-b)+b*(doc_len/avgdl)) + tf) piece, without the IDF factor.
@@ -26,8 +28,8 @@ float bm25_saturation(
  * being true upper bounds.
  */
 float bm25_idf(
-    const unsigned long long N,
-    const unsigned long long df_t
+    const count_t N,
+    const count_t df_t
 );
 
 /**
@@ -36,8 +38,8 @@ float bm25_idf(
  * bm25_idf(N, df_t) * (k1+1)*tf / (k1*((1-b) + b*(doc_len/avgdl)) + tf)
  */
 float calc_BM25(
-    const unsigned long long N,
-    const unsigned long long df_t,
+    const count_t N,
+    const count_t df_t,
     const float tf,
     const float doc_len,
     const float avgdl,

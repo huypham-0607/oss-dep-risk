@@ -28,9 +28,11 @@
 #include "startorch/utils/logger.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <queue>
 #include <stdexcept>
 #include <unordered_map>
@@ -60,13 +62,25 @@ namespace {
         }
     }
 
+    // Index format 2 stores some 64-bit in-memory counts as 32-bit values.
+    // Narrowing one that does not fit must fail, never wrap.
+    std::uint32_t to_format2_uint32(const count_t value, const char* what, const std::string& term) {
+        if (value > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error(std::format(
+                "Term {}: {} {} does not fit index format 2's 32-bit field.",
+                term, what, value
+            ));
+        }
+        return static_cast<std::uint32_t>(value);
+    }
+
     constexpr char METADATA_MAGIC[4] = {'S', 'T', 'M', 'D'};
 }
 
 BlockMeta::BlockMeta(
-    unsigned long long _doc_id,
-    size_t _start_addr,
-    float _block_ub
+    doc_id_t _doc_id,
+    addr_t _start_addr,
+    score_t _block_ub
 ) :
 doc_id(_doc_id),
 start_addr(_start_addr),
@@ -352,6 +366,10 @@ size_t build_posting_list(
  * build_posting_list writes a whole term in one call (see TermMeta).
  *
  * No leading term count - read_block_meta_file reads until a clean EOF.
+ *
+ * Format 2 stores doc_count and block_count as 32-bit values. TermMeta holds
+ * them as 64-bit, so they are narrowed here, and a value that does not fit
+ * fails the build instead of wrapping silently.
  */
 void write_block_meta_file(
     const fs::path& out_path,
@@ -366,10 +384,11 @@ void write_block_meta_file(
 
         out_file.write(term_meta.term_ub);
         out_file.write(term_meta.end_addr);
-        out_file.write(term_meta.doc_count);
+        std::uint32_t doc_count = to_format2_uint32(term_meta.doc_count, "doc_count", term);
+        out_file.write(doc_count);
         out_file.write(term_meta.file_index);
 
-        unsigned int block_count = term_meta.block_meta_list.size();
+        std::uint32_t block_count = to_format2_uint32(term_meta.block_meta_list.size(), "block count", term);
         out_file.write(block_count);
 
         unsigned char vbe_buffer[BUFFER_LIMIT];
@@ -402,21 +421,24 @@ std::vector<std::pair<std::string, TermMeta>> read_block_meta_file(
         TermMeta term_meta;
         read_field(in_file, term_meta.term_ub);
         read_field(in_file, term_meta.end_addr);
-        read_field(in_file, term_meta.doc_count);
+        // Format 2 stores doc_count as 32-bit; read it at that width, then widen.
+        std::uint32_t doc_count;
+        read_field(in_file, doc_count);
+        term_meta.doc_count = doc_count;
         read_field(in_file, term_meta.file_index);
 
-        unsigned int block_count;
+        std::uint32_t block_count;
         read_field(in_file, block_count);
         term_meta.block_meta_list.reserve(block_count);
 
-        unsigned long long cur_start_doc_id = 0;
-        for (unsigned int i = 0; i < block_count; i++) {
+        doc_id_t cur_start_doc_id = 0;
+        for (std::uint32_t i = 0; i < block_count; i++) {
             unsigned long long delta;
             read_field_vbe(in_file, delta);
             cur_start_doc_id += delta;
 
-            size_t start_addr;
-            float block_ub;
+            addr_t start_addr;
+            score_t block_ub;
             read_field(in_file, start_addr);
             read_field(in_file, block_ub);
 
@@ -657,7 +679,7 @@ IndexMeta load_index(const fs::path& meta_path) {
     return index;
 }
 
-std::vector<std::pair<std::string, unsigned int>> read_term_df_mapping (
+std::vector<std::pair<std::string, count_t>> read_term_df_mapping (
     const fs::path& meta_path
 ) {
     Logger logger(__FILE_NAME__, Logger::INFO);
@@ -666,7 +688,7 @@ std::vector<std::pair<std::string, unsigned int>> read_term_df_mapping (
     IndexMeta index = load_index(meta_path);
     logger.log(std::format("Finished fetching TermMeta from {}.", meta_path.string()));
 
-    std::vector<std::pair<std::string, unsigned int>> results;
+    std::vector<std::pair<std::string, count_t>> results;
     results.reserve(index.terms.size());
     for (auto& [term, metadata] : index.terms) {
         results.emplace_back(std::move(term), metadata.doc_count);
@@ -675,7 +697,7 @@ std::vector<std::pair<std::string, unsigned int>> read_term_df_mapping (
     logger.log(std::format("Sorting (term, df) mapping..."));
 
     std::sort(results.begin(), results.end(), [&] (
-        const std::pair<std::string, unsigned int>& a, const std::pair<std::string, unsigned int>& b) {
+        const std::pair<std::string, count_t>& a, const std::pair<std::string, count_t>& b) {
             return a.second > b.second;
         }
     );

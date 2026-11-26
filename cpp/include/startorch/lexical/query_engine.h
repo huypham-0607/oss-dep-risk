@@ -1,6 +1,7 @@
 #ifndef QUERY_ENGINE_H
 #define QUERY_ENGINE_H
 
+#include "startorch/lexical/index_types.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/logger.h"
@@ -32,11 +33,11 @@ public:
         const std::unordered_map<unsigned int, SafeFileMmap> &file_index_mapping
     );
 
-    int get_cur_block_size(const int block_id) const;
-    unsigned int get_doc_count() const;
+    int get_cur_block_size(const count_t block_id) const;
+    count_t get_doc_count() const;
     unsigned long long get_doc_id() const;
-    unsigned long long get_shallow_block_id() const;
-    unsigned long long get_block_count() const;
+    count_t get_shallow_block_id() const;
+    count_t get_block_count() const;
     unsigned long long get_next_block_doc_id() const;
     float get_term_upper_bound() const;
     float get_block_upper_bound() const;
@@ -51,14 +52,14 @@ private:
     const TermMeta* term_meta;
     const SafeFileMmap* posting_file;
     int block_size;
-    int cur_block_id;
-    int deep_block_id;
+    count_t cur_block_id;
+    count_t deep_block_id;
     size_t cur_addr;
     unsigned long long doc_id;
     int doc_pos;
 
     size_t read_posting_entry(unsigned long long &delta, unsigned int &freq) const;
-    int find_block(const unsigned long long target_doc_id) const;
+    count_t find_block(const unsigned long long target_doc_id) const;
 };
 
 void sort_posting(std::vector<PostingPointer>& postings);
@@ -93,19 +94,21 @@ template <typename Compare>
 void advance_one(
     std::vector<PostingPointer>& postings,
     const int pivot,
-    const unsigned long long N,
+    const count_t N,
     const unsigned long long target_doc_id,
     Compare cmp
 ) {
     unsigned long long doc = postings[pivot].get_doc_id();
 
-    unsigned int min_df = N+1;
+    // Every df is at most N, so N + 1 starts above all of them. 64-bit: a
+    // 32-bit min_df would wrap to 0 at N = 2^32 - 1 and match nothing.
+    count_t min_df = N + 1;
     int advance_id = -1;
 
     int idx = 0;
     while (idx < static_cast<int>(postings.size()) && cmp(postings[idx].get_doc_id(), doc)) {
 
-        const unsigned int df = postings[idx].get_doc_count();
+        const count_t df = postings[idx].get_doc_count();
         if (df < min_df) {
             min_df = df;
             advance_id = idx;

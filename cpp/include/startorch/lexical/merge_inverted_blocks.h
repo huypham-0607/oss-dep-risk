@@ -2,6 +2,7 @@
 #define MERGE_INVERTED_BLOCKS_H
 
 #include "startorch/lexical/build_params.h"
+#include "startorch/lexical/index_types.h"
 
 #include <filesystem>
 #include <string>
@@ -20,14 +21,14 @@
  * memory - just-flushed or just-loaded - already holds an absolute doc_id.
  */
 struct BlockMeta {
-    unsigned long long doc_id;
-    size_t start_addr;
-    float block_ub;
+    doc_id_t doc_id;
+    addr_t start_addr;
+    score_t block_ub;
 
     BlockMeta(
-        unsigned long long _doc_id,
-        size_t _start_addr,
-        float _block_ub
+        doc_id_t _doc_id,
+        addr_t _start_addr,
+        score_t _block_ub
     );
 };
 
@@ -47,11 +48,16 @@ struct BlockMeta {
  * first block's start_addr, this gives a hard, self-contained bound for
  * safe reads/seeks over this term's data without depending on adjacent
  * terms' placement.
+ *
+ * In memory, doc_count is 64-bit. block_meta.bin (index format 2) still
+ * stores it, file_index and each term's block count as 32-bit values;
+ * write_block_meta_file and read_block_meta_file convert explicitly, so the
+ * file layout does not change with these types.
  */
 struct TermMeta {
-    float term_ub;
-    size_t end_addr;
-    unsigned int doc_count;
+    score_t term_ub;
+    addr_t end_addr;
+    count_t doc_count;
     unsigned int file_index;
     std::vector<BlockMeta> block_meta_list;
 
@@ -194,7 +200,7 @@ IndexMeta load_index(const std::filesystem::path& meta_path);
  *
  * @param meta_path path to the index's metadata.bin
  */
-std::vector<std::pair<std::string, unsigned int>> read_term_df_mapping(
+std::vector<std::pair<std::string, count_t>> read_term_df_mapping(
     const std::filesystem::path& meta_path
 );
 

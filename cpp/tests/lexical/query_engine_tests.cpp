@@ -626,6 +626,23 @@ namespace QueryHelpersTest {
         EXPECT_EQ(postings[t3].get_doc_id(), MAX_DOC_ID) << "t3's only posting was consumed";
     }
 
+    TEST_F(QueryHelpersTest, AdvanceOneDoesNotWrapAtThe32BitDocumentLimit) {
+        // min_df starts at N + 1. As a 32-bit value it wrapped to 0 at
+        // N = 2^32 - 1, so no df was ever smaller, no cursor was picked, and
+        // advance_one threw. Same postings and expectations as the
+        // std::less test above, only N changes.
+        setupCorpus();
+        auto postings = makeSortedPostings();
+        int t1 = indexOf(postings, 1.0f), t2 = indexOf(postings, 0.8f), t3 = indexOf(postings, 0.6f);
+
+        const count_t n_at_limit = 4294967295ull;
+        ASSERT_NO_THROW(advance_one(postings, 2, n_at_limit, 2, std::less<>{}));
+
+        EXPECT_EQ(postings[t1].get_doc_id(), 0u);
+        EXPECT_EQ(postings[t2].get_doc_id(), 3u) << "t2 (lowest df before the pivot) should have advanced";
+        EXPECT_EQ(postings[t3].get_doc_id(), 2u);
+    }
+
     TEST_F(QueryHelpersTest, GetNewCandidateReturnsRealNextBlockStartWhenAvailable) {
         setupCorpus();
         auto postings = makeSortedPostings();

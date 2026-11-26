@@ -60,14 +60,16 @@ PostingPointer::PostingPointer(
     doc_pos = 0;
 }
 
-int PostingPointer::get_cur_block_size(const int block_id) const {
-    if (block_id == static_cast<int>(term_meta->block_meta_list.size()) - 1) {
-        return term_meta->doc_count - block_size * block_id;
+int PostingPointer::get_cur_block_size(const count_t block_id) const {
+    // A term has at least one block, so size() - 1 cannot wrap. Only the last
+    // block can be partial, and it holds at most block_size postings.
+    if (block_id == term_meta->block_meta_list.size() - 1) {
+        return static_cast<int>(term_meta->doc_count - static_cast<count_t>(block_size) * block_id);
     }
     return block_size;
 }
 
-unsigned int PostingPointer::get_doc_count() const {
+count_t PostingPointer::get_doc_count() const {
     return term_meta->doc_count;
 }
 
@@ -75,16 +77,16 @@ unsigned long long PostingPointer::get_doc_id() const {
     return doc_id;
 }
 
-unsigned long long PostingPointer::get_shallow_block_id() const {
+count_t PostingPointer::get_shallow_block_id() const {
     return cur_block_id;
 }
 
-unsigned long long PostingPointer::get_block_count() const {
+count_t PostingPointer::get_block_count() const {
     return term_meta->block_meta_list.size();
 }
 
 unsigned long long PostingPointer::get_next_block_doc_id() const {
-    if (cur_block_id + 1 >= static_cast<int>(term_meta->block_meta_list.size())) {
+    if (cur_block_id + 1 >= term_meta->block_meta_list.size()) {
         return MAX_DOC_ID;
     }
     else {
@@ -97,7 +99,7 @@ float PostingPointer::get_term_upper_bound() const {
 }
 
 float PostingPointer::get_block_upper_bound() const {
-    if (cur_block_id == static_cast<int>(term_meta->block_meta_list.size())) {
+    if (cur_block_id >= term_meta->block_meta_list.size()) {
         throw std::runtime_error(std::format(
             "Unable to get block upper_bound: cur_block_id {} exceeded range [0,{}).",
             cur_block_id, term_meta->block_meta_list.size()
@@ -119,16 +121,26 @@ unsigned int PostingPointer::get_frequency() const {
 }
 
 // Index of the block that would contain target_doc_id.
-int PostingPointer::find_block(const unsigned long long target_doc_id) const {
+count_t PostingPointer::find_block(const unsigned long long target_doc_id) const {
     auto it = std::upper_bound(
         term_meta->block_meta_list.begin(),
         term_meta->block_meta_list.end(),
         target_doc_id,
-        [&] (unsigned long long val, BlockMeta x) {
+        [&] (unsigned long long val, const BlockMeta& x) {
             return val < x.doc_id;
         }
     );
-    int new_block = static_cast<int>((it - term_meta->block_meta_list.begin()) - 1);
+
+    // A target before the first block would be block -1. Block indexes are
+    // unsigned, so catch it here instead of letting it wrap. BMW never asks for
+    // it: a cursor only moves forward from a doc it has already reached.
+    if (it == term_meta->block_meta_list.begin()) {
+        throw std::runtime_error(std::format(
+            "Unable to advance PostingPointer: target doc_id {} is before term {}'s first block.",
+            target_doc_id, term
+        ));
+    }
+    count_t new_block = static_cast<count_t>(it - term_meta->block_meta_list.begin()) - 1;
 
     // Impossible given how BMW works.
     if (new_block < cur_block_id) {
@@ -146,7 +158,7 @@ void PostingPointer::next_shallow(const unsigned long long target_doc_id) {
 }
 
 void PostingPointer::next_shallow_deep(const unsigned long long target_doc_id) {
-    int new_block = find_block(target_doc_id);
+    count_t new_block = find_block(target_doc_id);
 
     if (new_block > deep_block_id) {
         deep_block_id = new_block;
@@ -180,7 +192,7 @@ void PostingPointer::next(const unsigned long long target_doc_id) {
     if (doc_id < target_doc_id) {
         ++deep_block_id;
         ++cur_block_id;
-        if (deep_block_id == static_cast<int>(term_meta->block_meta_list.size())) {
+        if (deep_block_id == term_meta->block_meta_list.size()) {
             cur_addr = term_meta->end_addr;
             doc_id = MAX_DOC_ID;
             doc_pos = 0;
@@ -273,8 +285,8 @@ float evaluate_prefix(
             ));
         }
 
-        const unsigned long long N = doc_len_list.size();
-        const unsigned int df_t = postings[idx].get_doc_count();
+        const count_t N = doc_len_list.size();
+        const count_t df_t = postings[idx].get_doc_count();
         const unsigned int tf = postings[idx].get_frequency();
         const float doc_len = doc_len_list[postings[idx].get_doc_id()];
 
