@@ -75,6 +75,20 @@ public:
      */
     const SafeFileMmap& posting_file(file_index_t index) const;
 
+    /**
+     * @brief Size of a posting file in bytes, 0 for an empty one.
+     * @throws std::runtime_error if index is not a posting file of this index
+     */
+    addr_t posting_file_size(file_index_t index) const;
+
+    // The whole arrays, unchecked, for verify_index, which checks every record
+    // against them. Searches use the per-term accessors above.
+    std::span<const char> term_bytes() const { return strings; }
+    const index_format::TermRecord& sentinel() const { return records.back(); }
+    std::span<const doc_id_t> every_block_doc_id() const { return all_block_doc_ids; }
+    std::span<const addr_t> every_block_addr() const { return all_block_addrs; }
+    std::span<const score_t> every_block_ub() const { return all_block_ubs; }
+
 private:
     std::filesystem::path dir;
     IndexMetadata meta;

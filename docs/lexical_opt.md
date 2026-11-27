@@ -392,6 +392,21 @@ the OptiPlex. It checks:
 - each `term_ub` is at least every block bound of its term;
 - the document-length count equals `N`.
 
+**As built** (phase 6): `startorch verify-index --profile <name>`, backed by `startorch_cpp.verify_index`
+([`index_verifier.h`](../cpp/include/startorch/lexical/index_verifier.h)) and
+[`verify.py`](../python/src/startorch/lexical/verify.py). It exits with 1 if any check fails. It never raises for a
+broken index: each check counts its failing terms and describes the first 10. One sequential pass over the term and
+block arrays; the posting files' contents are not read. Beyond the list above, it also checks:
+- term strings are contiguous and non-empty;
+- the first term starts at block 0, and each term's block count fits its document count and `block_size` (the
+  cursor relies on this to know where a block ends);
+- every block's first document has a nonzero length;
+- **postings tile each posting file exactly:** each term starts where the previous term in its file ended, from
+  byte 0 to the file's end, so stray or missing bytes are caught, not only addresses outside the file;
+- every bound is finite and not negative;
+- **the doc-id lookup** (Python side) opens and holds at least `N` documents, which catches a lookup copied from
+  another build.
+
 ### 5.3 After each rebuild
 
 - The verifier passes.
@@ -515,6 +530,19 @@ changed, for the user to review and commit.
     SPIMI pass, plus a new test where the memory limit cuts the stream mid-document.
   - **Checked on real data:** MS MARCO rebuilt into `python/.tmp` from its existing token stream (41 s, peak RSS
     1.28 GiB): all 10 index files byte-identical to the phase 4 build, and no format 2 file written.
+  - Committed by the user.
+- **Phase 6: implemented 2026-11-26, awaiting review.** `ctest` 255/255 (20 new), `uv run pytest` 157 passed, 20
+  skipped (10 new). The verifier and reader tests are clean under AddressSanitizer and UndefinedBehaviorSanitizer.
+  - **What it checks:** §5.2, plus the additions listed there under "As built".
+  - **`IndexReader` gained read-only accessors** for the whole arrays (`term_bytes`, `sentinel`,
+    `every_block_doc_id`, `every_block_addr`, `every_block_ub`) and `posting_file_size`; searches still use the
+    per-term ones.
+  - **Tests:** a valid index built by `build_index` passes, as does one whose last posting file is empty; then one
+    copy broken per check, each patched on disk, asserting that only that check fails and by how much. A garbage
+    test overwrites every record with `0xFF` bytes and checks the verifier reports it without crashing. Python tests
+    cover the binding, the lookup check, the summary and the command's exit code on copies of the fixture index.
+  - **Checked on real data:** the format 3 MS MARCO index in `python/.tmp/phase4_check/` passes every check in
+    0.1 s (3.0M blocks).
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

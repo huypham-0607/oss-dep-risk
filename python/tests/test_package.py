@@ -28,6 +28,7 @@ MODULES = [
     "startorch.lexical.doc_id_lookup",
     "startorch.lexical.search",
     "startorch.lexical.tokenizer",
+    "startorch.lexical.verify",
     "startorch.utils.duckdb",
     "startorch.utils.logger",
     "startorch.utils.misc",

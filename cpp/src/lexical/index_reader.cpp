@@ -195,6 +195,16 @@ const SafeFileMmap& IndexReader::posting_file(const file_index_t index) const {
     return *posting_files[index];
 }
 
+addr_t IndexReader::posting_file_size(const file_index_t index) const {
+    if (index >= posting_files.size()) {
+        throw std::runtime_error(std::format(
+            "Posting file {} is not a posting file of the index in {} ({} files).",
+            index, dir.string(), posting_files.size()
+        ));
+    }
+    return posting_files[index].has_value() ? posting_files[index]->size() : 0;
+}
+
 void IndexReader::check_record(const TermRecord& record) const {
     const std::string_view term = term_string(record);
     const auto [first, end] = block_range(record);

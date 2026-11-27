@@ -23,12 +23,12 @@ def run_help(*args: str) -> str:
     return proc.stdout
 
 
-@pytest.mark.parametrize("command", [[], ["ingest"], ["gen-works-subset"], ["build-posting"], ["query"]])
+@pytest.mark.parametrize("command", [[], ["ingest"], ["gen-works-subset"], ["build-posting"], ["verify-index"], ["query"]])
 def test_help_runs(command):
     assert "usage:" in run_help(*command).lower()
 
 
-@pytest.mark.parametrize(("command", "kind"), [("gen-works-subset", "openalex"), ("build-posting", None), ("query", None)])
+@pytest.mark.parametrize(("command", "kind"), [("gen-works-subset", "openalex"), ("build-posting", None), ("verify-index", None), ("query", None)])
 def test_profile_choices_match_config(command, kind):
     match = re.search(r"--profile \{([^}]*)\}", run_help(command))
     assert match, "no --profile choices in --help"

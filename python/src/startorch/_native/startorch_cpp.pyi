@@ -6,6 +6,7 @@ read this file instead. Hand-maintained: update it whenever bindings.cpp changes
 
 from datetime import timedelta
 from os import PathLike
+from pathlib import Path
 
 _Path = str | PathLike[str]
 
@@ -120,5 +121,69 @@ def read_term_df_mapping(meta_path: _Path) -> list[tuple[str, int]]:
 
     Raises:
         RuntimeError: If an index file is missing, or the metadata format is outdated.
+    """
+    ...
+
+class VerifyCheck:
+    """One property verify_index checks, and how often it fails."""
+    @property
+    def name(self) -> str:
+        """Short id, e.g. "term order"."""
+        ...
+    @property
+    def description(self) -> str:
+        """The property, in a sentence."""
+        ...
+    @property
+    def failures(self) -> int:
+        """Terms that break it (files, for the files check and uncovered posting bytes)."""
+        ...
+    @property
+    def examples(self) -> list[str]:
+        """The first few failures, described."""
+        ...
+    @property
+    def ok(self) -> bool:
+        """True if nothing failed."""
+        ...
+
+class VerifyReport:
+    """What verify_index found."""
+    @property
+    def meta_path(self) -> Path: ...
+    @property
+    def loaded(self) -> bool:
+        """False if the index did not load; then only the files check ran."""
+        ...
+    @property
+    def checks(self) -> list[VerifyCheck]:
+        """The checks that ran, in order."""
+        ...
+    @property
+    def seconds(self) -> float: ...
+    @property
+    def term_count(self) -> int: ...
+    @property
+    def block_count(self) -> int: ...
+    @property
+    def n_docs(self) -> int: ...
+    @property
+    def posting_file_count(self) -> int: ...
+    @property
+    def ok(self) -> bool:
+        """True if the index loaded and every check passed."""
+        ...
+
+def verify_index(meta_path: _Path) -> VerifyReport:
+    """Checks a finished index against every invariant the engine relies on.
+
+    Reads the term, block and length files in one pass, not the postings
+    themselves. Releases the GIL while it runs.
+
+    Args:
+        meta_path: Path to the index's metadata.bin.
+
+    Returns:
+        The report. A broken index is reported, never raised.
     """
     ...

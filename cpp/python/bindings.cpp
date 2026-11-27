@@ -5,7 +5,8 @@
 #include "startorch/lexical/query_engine.h"
 #include "startorch/lexical/build_index.h"
 #include "startorch/lexical/build_params.h"
-#include "startorch/lexical/merge_inverted_blocks.h"
+#include "startorch/lexical/index_reader.h"
+#include "startorch/lexical/index_verifier.h"
 #include "startorch/lexical/file_names.h"
 
 namespace py = pybind11;
@@ -91,5 +92,32 @@ PYBIND11_MODULE(startorch_cpp, m) {
         &read_term_df_mapping,
         py::arg("meta_path"),
         "Return a vector of (term, df) mapping."
+    );
+
+    py::class_<VerifyCheck>(m, "VerifyCheck", "One property verify_index checks, and how often it fails.")
+        .def_readonly("name", &VerifyCheck::name, "Short id, e.g. 'term order'.")
+        .def_readonly("description", &VerifyCheck::description, "The property, in a sentence.")
+        .def_readonly("failures", &VerifyCheck::failures, "Terms (or files) that break it.")
+        .def_readonly("examples", &VerifyCheck::examples, "The first few failures, described.")
+        .def_property_readonly("ok", &VerifyCheck::ok, "True if nothing failed.");
+
+    py::class_<VerifyReport>(m, "VerifyReport", "What verify_index found.")
+        .def_readonly("meta_path", &VerifyReport::meta_path)
+        .def_readonly("loaded", &VerifyReport::loaded, "False if the index did not load; then only the files check ran.")
+        .def_readonly("checks", &VerifyReport::checks, "The checks that ran, in order.")
+        .def_readonly("seconds", &VerifyReport::seconds)
+        .def_property_readonly("term_count", [](const VerifyReport& r) { return r.metadata.term_count; })
+        .def_property_readonly("block_count", [](const VerifyReport& r) { return r.metadata.block_count; })
+        .def_property_readonly("n_docs", [](const VerifyReport& r) { return r.metadata.n_docs; })
+        .def_property_readonly("posting_file_count", [](const VerifyReport& r) { return r.metadata.posting_file_count; })
+        .def_property_readonly("ok", &VerifyReport::ok, "True if the index loaded and every check passed.");
+
+    m.def(
+        "verify_index",
+        &verify_index,
+        py::arg("meta_path"),
+        py::call_guard<py::gil_scoped_release>(),
+        "Check a finished index against every invariant the engine relies on. "
+        "Never raises for a broken index: problems are in the returned report."
     );
 }
