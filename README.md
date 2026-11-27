@@ -168,7 +168,7 @@ startorch/
 │   │   ├── lexical/                    ✅ SPIMI index + Block-Max WAND query engine
 │   │   └── graph/                      CSR/CSC, PageRank, PPR
 │   ├── python/bindings.cpp             ✅ pybind11 module (startorch_cpp)
-│   ├── tests/                          ✅ 198 GoogleTest cases
+│   ├── tests/                          ✅ 255 GoogleTest cases
 │   └── benchmarks/                     benchmark datasets and future harnesses
 │
 ├── frontend/                           ✅ search page: HTML, plain JavaScript, Pico.css
@@ -178,7 +178,7 @@ startorch/
 │   │   ├── cli.py                      ✅ main `startorch` CLI
 │   │   ├── ingest/                     ✅ fetch_data.py, works_subset.py
 │   │   ├── lexical/                    ✅ tokenizer.py, build_posting.py,
-│   │   │                                  doc_id_lookup.py, search.py
+│   │   │                                  doc_id_lookup.py, search.py, verify.py
 │   │   ├── utils/                      ✅ paths.py, logger.py, misc.py, duckdb.py
 │   │   ├── api/                        ✅ FastAPI app + response models
 │   │   └── _native/                    ✅ compiled startorch_cpp + type stub
@@ -190,6 +190,7 @@ startorch/
 │   ├── initialization.md               overall project plan
 │   ├── algorithm_design.md             retrieval/ranking design (deprecated)
 │   ├── retrieval_engine.md             BM25 + Block-Max WAND implementation
+│   ├── lexical_opt.md                  memory-mapped index format 3: design, plan, rebuild steps
 │   ├── bmw_technical_report.md         Comprehensive BMW implementation technical report + benchmarks.
 │   ├── data_pipeline.md                OpenAlex ingestion pipeline
 │   ├── deployment.md                   EC2 + S3 deployment

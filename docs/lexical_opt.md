@@ -289,17 +289,124 @@ only ever follows complete files.
 
 ### 3.7 Rebuilding the indexes
 
-Only after the whole test suite passes (§5). Order: msmarco, then math-en, then full-en.
+Only after the whole test suite passes (§5). The user runs every step that writes under `/data`. Order: msmarco,
+then math-en, then full-en. Commands run from `python/` unless they `cd` elsewhere.
 
-1. **Rollback copy.** Copy today's metadata files and lookup to `/data/scholar_rank/posting/full-en-cached/`:
-   `posting/block_meta.bin`, `posting/doc_len_list.bin`, `posting/doc_len_meta.bin`, `posting/metadata.bin`,
-   `posting/metadata.txt`, and `lookup/doc_id_lookup.bin`. About 7.6 GiB. The posting files come out the same
-   either way, so they are not copied. To roll back, check out the previous commit and copy these files back.
-2. **Rebuild with the existing command:** `startorch build-posting --profile <name>`. It reruns the tokenizer,
-   which writes the new lookup (§4) and a fresh token stream, then runs `build_index`, which writes version 3.
-   It overwrites the partial blocks and the index in place. The old `lookup/doc_id_lookup.bin` stays where it is,
-   since the new lookup is `doc_ids.bin`. Nothing reads it any more; delete it once the rebuild checks out.
-3. **Run the verifier** (§5.2) on the result, then the checks in §5.3.
+**What a rebuild touches.** `build-posting` reruns the tokenizer, which deletes the old token files, then writes a
+fresh token stream and the new `lookup/doc_ids.bin`. `build_index` then deletes the old partial blocks, and
+overwrites `posting_*.bin`, `metadata.bin` and `metadata.txt` in place, next to the six new data files. The format 2
+files (`block_meta.bin`, `doc_len_list.bin`, `doc_len_meta.bin`, `lookup/doc_id_lookup.bin`) keep their names, so
+nothing overwrites them: they stay until step 6 deletes them. `/data` has 468 GB free, enough for every step.
+
+**Why the posting files are copied.** They are overwritten in place, and they should come out byte-identical. A
+copy of the old ones shows whether they did and, if not, exactly where they differ (`diff_postings.py`, below), and
+it makes rolling back a file copy instead of an hours-long rebuild. `/data` is btrfs, where `cp --reflink=auto`
+shares the file's blocks: the copy takes about a second and no space until the rebuild writes new data. Then it
+keeps the old blocks, about 45 GB for full-en.
+
+**0. Before starting.**
+- Branch `lexical-opt`, with `cmake --build build` run from `cpp/`, and `ctest` and `uv run pytest` green.
+- **Nothing may have the index open.** Stop `fastapi dev` and any local `docker compose` stack: posting files are
+  rewritten in place, and a process that has them mapped can crash.
+- Keep the format 2 MS MARCO results to compare against, in `python/.tmp`:
+
+  ```bash
+  R=$PWD/.tmp/rebuild        # set it again in any new shell; later steps use it
+  mkdir -p $R
+  cp /data/scholar_rank/benchmark/msmarco/query_result/{ms_mrr10.tsv,mrr10.txt,recall1000.txt} $R/
+  ```
+
+**1. Copy the old indexes** of msmarco and full-en: the format 2 files, the metadata, the old lookup, and the posting
+files. math-en needs none (step 3).
+
+```bash
+for pair in /data/scholar_rank/benchmark/msmarco:/data/scholar_rank/benchmark/msmarco-cached \
+            /data/scholar_rank/posting/full-en:/data/scholar_rank/posting/full-en-cached; do
+  F=${pair%%:*} C=${pair##*:}
+  mkdir -p $C/posting $C/lookup
+  cp -p --reflink=auto $F/posting/{block_meta.bin,doc_len_list.bin,doc_len_meta.bin,metadata.bin,metadata.txt} $C/posting/
+  cp -p --reflink=auto $F/posting/posting_*.bin $C/posting/
+  cp -p --reflink=auto $F/lookup/doc_id_lookup.bin $C/lookup/
+done
+```
+
+**2. msmarco** (a few minutes).
+
+```bash
+uv run startorch build-posting --profile msmarco
+uv run startorch verify-index --profile msmarco            # "The index is valid."
+uv run python $R/same_lookup.py msmarco          # same raw ids in the same order
+uv run python $R/diff_postings.py /data/scholar_rank/benchmark/msmarco-cached/posting \
+    /data/scholar_rank/benchmark/msmarco/posting           # "2 of 2 posting files identical"
+uv run pytest                                              # the 20 index tests run now, instead of skipping
+uv run python benchmark/retrieval/bmw_correctness.py ms-marco
+cd /data/scholar_rank/benchmark/msmarco
+python3 ms_marco_eval.py ../data/msmarco/qrels.dev.small.tsv query_result/ms_mrr10.tsv     # MRR @10: 0.19248072...
+trec_eval/trec_eval -m recall.1000 ../data/msmarco/qrels.dev.small.tsv query_result/trec_recall1000.trec  # 0.8778
+cd -
+```
+
+- **Expected:** MRR@10 0.1924807272479192 and Recall@1000 0.8778, the values since round 1's IDF change
+  (`refractor.md` §2). The `mrr10.txt`, `recall1000.txt` and `ms_mrr10.tsv` that step 0 saved are older, from
+  2026-08-16, before that change: 0.19256867694546775, with 6,842 of 6,980 top-10s identical to today's. They
+  do not describe format 2 on the current index.
+- **Result (2026-11-27):** MRR@10 0.1924807272479192 and Recall@1000 0.8778, as expected. The verifier passes, the
+  lookup lists the same raw ids, both posting files are byte-identical, and `pytest` passes 177 with nothing
+  skipped. At k=10, all of the first 1,000 dev queries return the same top 10 as the format 2 baseline (§5.4). The
+  k=1000 run's top 10s match it on 982: a deeper search prunes differently and can order tied scores another way.
+
+**3. math-en** (minutes). Its current index is format 1 (August), so it has not loaded since 2026-09-19 anyway.
+
+```bash
+uv run startorch build-posting --profile math-en
+uv run startorch verify-index --profile math-en
+```
+
+engr-en is also format 1 (August), and has no step here. Rebuild it the same way, or delete
+`/data/scholar_rank/posting/engr-en` if it is no longer needed.
+
+**4. full-en** (several hours; neither the tokenizer nor the build time is on record). Close anything else using
+much memory first. The build should need less than before, because the merge no longer keeps every term's metadata.
+
+```bash
+( time uv run startorch build-posting --profile full-en ) 2>&1 | tee $R/full-en_build.log
+uv run startorch verify-index --profile full-en
+uv run python $R/same_lookup.py full-en
+uv run python $R/diff_postings.py /data/scholar_rank/posting/full-en-cached/posting \
+    /data/scholar_rank/posting/full-en/posting             # "47 of 47 posting files identical"
+```
+
+- **If posting files differ,** `diff_postings.py` lists, per file, how many bytes differ and the first regions,
+  each named by the term and block it falls in, plus files present on one side only. Keep `full-en-cached/` and
+  bring the output back before going on. A changed file size shifts every later byte, so only that file's first
+  region is meaningful.
+- `time` reports the wall time; the log keeps the build's own timings. Note both in §5.4.
+
+**5. Measure** (§5.3), on the workstation now and on the OptiPlex later:
+
+```bash
+uv run python .tmp/lexical_baseline/engine_profile.py all --out .tmp/lexical_baseline/format3
+uv run python .tmp/lexical_baseline/compare_top10.py .tmp/lexical_baseline/format2 .tmp/lexical_baseline/format3
+```
+
+The first command records load time, heap and latency for format 3, the same way as §5.4. The second compares
+every saved top 10, full-en included, against format 2's. Then run a handful of full-en queries through the site.
+
+**6. Clean up,** once everything above checks out:
+
+```bash
+for d in /data/scholar_rank/benchmark/msmarco /data/scholar_rank/posting/math-en /data/scholar_rank/posting/full-en; do
+  rm -f $d/posting/{block_meta.bin,doc_len_list.bin,doc_len_meta.bin} $d/lookup/doc_id_lookup.bin
+done
+```
+
+Delete `msmarco-cached/` once msmarco checks out. Keep `full-en-cached/` until format 3 has served for a while
+(for example, until `lexical-opt` is merged and the deployment uses it), then delete it.
+
+**Rolling back.** Check out the commit before the rewrite (`eda0cda`, also `main`) in a separate worktree, build
+its `.so`, and copy `<profile>-cached/posting/*` and `<profile>-cached/lookup/doc_id_lookup.bin` back into the
+profile's folder. The old engine reads only those files, and ignores the format 3 files. math-en has no copy:
+rebuild it on the old commit in minutes.
 
 **An optional `build-index` command,** for later. It would run only `build_index` from an existing token stream,
 which skips the tokenizer when only the index format changes. If added, it must check its inputs **before
@@ -543,6 +650,17 @@ changed, for the user to review and commit.
     cover the binding, the lookup check, the summary and the command's exit code on copies of the fixture index.
   - **Checked on real data:** the format 3 MS MARCO index in `python/.tmp/phase4_check/` passes every check in
     0.1 s (3.0M blocks).
+  - Committed as `00fc442`.
+- **Phase 7: in progress (2026-11-27).**
+  - **Done:** `retrieval_engine.md` §2.2.2 and `algorithm_design.md` describe format 3, and the README's tree is
+    current. The rebuild runbook is §3.7, with three read-only helpers in `python/.tmp/`: `rebuild/same_lookup.py`
+    checks that a new lookup lists the old raw ids in the same order, `rebuild/diff_postings.py` compares the old
+    and new posting files and names the term and block of each difference, and `lexical_baseline/compare_top10.py`
+    compares the top-10s that the baseline script saved, full-en included.
+  - **Waiting on the rebuild** (§3.7, run by the user): the format 3 numbers in §5.4, the README's memory
+    paragraph, `deployment.md`'s file list and memory figures, and `mem_limit` in `compose.yaml`, set from the
+    measurements as in the note below. `bmw_technical_report.md` describes the format 2 benchmark and is left to
+    its author.
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

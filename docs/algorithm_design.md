@@ -86,8 +86,9 @@ access, not linear scan):
   this project is actually building than a scipy-based example.
 
 **Note**: the same "sparse raw IDs are unusable as array indices" problem already got solved on the BMW side —
-`tokenizer.py` ranks every document into a dense `[0,N)` `mapped_id` up front (`doc_id_lookup.bin`), and all
-retrieval-side structures (posting lists, `doc_len_list.bin`, BMW block metadata) index by it. Whether the
+`tokenizer.py` ranks every document into a dense `[0,N)` `mapped_id` up front (`lookup/doc_ids.bin`, where a
+document's mapped id is its position), and all retrieval-side structures (posting lists, `doc_len.bin`, BMW block
+metadata) index by it. Whether the
 graph's node IDs reuse that same mapped_id space or need their own numbering is still open — worth deciding by
 reusing rather than re-solving, since it's the identical underlying question.
 
@@ -233,18 +234,22 @@ cpp/
 │   │   ├── bm25.h                      ✅ calc_BM25, bm25_saturation
 │   │   ├── token_stream.h              ✅ read_token (tokenizer wire format)
 │   │   ├── construct_inverted_blocks.h ✅ SPIMI partial-block construction
-│   │   ├── construct_doc_len_list.h    ✅ document-length table construction
-│   │   ├── merge_inverted_blocks.h     ✅ BlockMeta/TermMeta, k-way merge, BMW block metadata + metadata file
+│   │   ├── doc_len_counter.h           ✅ document lengths, counted during the SPIMI pass
+│   │   ├── merge_inverted_blocks.h     ✅ BlockMeta/TermMeta, k-way merge, metadata file
+│   │   ├── index_types.h, index_format.h ✅ id/count/address types; format 3 headers and term record
+│   │   ├── index_writer.h              ✅ writes the term, block and length files during the merge
+│   │   ├── index_reader.h              ✅ memory-mapped view of an index, term lookup
+│   │   ├── index_verifier.h            ✅ verify_index: every invariant the engine relies on
 │   │   └── query_engine.h              ✅ PostingPointer, WAND/BMW query loop
 │   └── graph/                          # CSR/CSC structures, PageRank, PPR headers — not started
 ├── src/
 │   ├── utils/                          ✅ mirrors headers above
 │   ├── lexical/                        ✅ mirrors headers above, including query_engine.cpp
 │   └── graph/                          # not started
-├── python/bindings.cpp                 ✅ pybind11 module: build_index, QueryEngine, file_names
+├── python/bindings.cpp                 ✅ pybind11 module: build_index, QueryEngine, verify_index, file_names
 ├── tests/
 │   ├── utils/                          ✅ vbe_tests, file_io_tests
-│   ├── lexical/                        ✅ one GoogleTest binary per source file above — 196 tests total
+│   ├── lexical/                        ✅ one GoogleTest binary per source file above — 255 tests in all
 │   └── graph/
 └── benchmarks/                         # ties to the BEIR/SNAP/OGB datasets already compiled — not started
 ```
@@ -254,15 +259,16 @@ The Python side is being refactored alongside this (see `README.md` for the curr
 ```
 python/src/startorch/
 ├── cli.py                              ✅ single startorch command: ingest, gen-works-subset,
-│                                            build-posting, query
+│                                            build-posting, verify-index, query
 ├── ingest/
 │   ├── fetch_data.py                   ✅ EntityIngestor (base class) + WorksIngestor (the Works entity)
 │   └── works_subset.py                 ✅ WorksSubsetter — filters the full corpus into a smaller test set
 ├── lexical/
 │   ├── tokenizer.py                    ✅ tokenization + doc_id remapping, any corpus via a source query
 │   ├── build_posting.py                ✅ PostingBuilder — tokenize, then startorch_cpp.build_index
-│   ├── doc_id_lookup.py                ✅ DocIdLookup — mapped_id <-> raw OpenAlex id
-│   └── search.py                       ✅ Searcher — one loaded index, many queries
+│   ├── doc_id_lookup.py                ✅ DocIdLookup, LookupWriter — mapped_id <-> raw OpenAlex id
+│   ├── search.py                       ✅ Searcher — one loaded index, many queries
+│   └── verify.py                       ✅ verify_profile — the C++ checks plus the doc-id lookup
 └── utils/
     ├── paths.py                        ✅ profile(name) over project-config.toml
     ├── logger.py                       ✅ get_logger
