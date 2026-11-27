@@ -495,6 +495,26 @@ changed, for the user to review and commit.
     from the existing token stream (42 s). All 1,000 dev queries return the same top 10 as the format 2 baseline
     (§5.4), in the same order. It loads in 30 ms (format 2: 0.5 s), and after the queries the whole process holds
     0.09 GiB of heap. Both posting files are byte-identical to `/data`'s, which the rollback copy relies on.
+  - Committed as `16dc4ce`.
+- **Phase 5: implemented 2026-11-26, awaiting review.** `ctest` 235/235, `uv run pytest` 147 passed, 20 skipped.
+  Format 2 is gone: the build writes only format 3, and nothing reads format 2.
+  - **Deleted:** `write_block_meta_file`, `read_block_meta_file`, `load_index` and `IndexMeta`, the
+    `merge_inverted_blocks` wrappers (they loaded lengths from format 2 files), `construct_doc_len_list` (the
+    separate pass), `DocLenCounter::write`, the `doc_len_list.bin`/`doc_len_meta.bin` readers and writers, the
+    `BLOCK_META`, `DOC_LEN_LIST` and `DOC_LEN_META` names (and their bindings and stub entries), and `io_bench`'s
+    `doclen` and `blockmeta` modes.
+  - **`term_meta_mapping` is gone.** The merge reuses one `TermMeta` for every term and hands it to `IndexWriter`
+    the moment the term is written, so the build no longer holds every term's metadata until the end.
+  - **`DocLenCounter`** now lives alone in the header-only `doc_len_counter.h` (renamed from
+    `construct_doc_len_list.h`; the `.cpp` was deleted).
+  - **Tests:** the merge tests call `merge_partial_blocks` with lengths in memory and read terms back through
+    `IndexReader`. The format 2 comparison became `IndexFilesMatchAnIndependentMergeOfThePartialBlocks`, which
+    parses the raw files and checks them against a merge done in the test (postings, block bounds recomputed with
+    `calc_BM25`, addresses, lengths). `BuildIndexTest.WritesExactlyTheIndexFiles` checks the folder holds exactly
+    the format 3 files. The length-counting regressions moved to `doc_len_counter_tests.cpp`, counting through the
+    SPIMI pass, plus a new test where the memory limit cuts the stream mid-document.
+  - **Checked on real data:** MS MARCO rebuilt into `python/.tmp` from its existing token stream (41 s, peak RSS
+    1.28 GiB): all 10 index files byte-identical to the phase 4 build, and no format 2 file written.
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

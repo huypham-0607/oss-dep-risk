@@ -14,11 +14,8 @@ namespace py = pybind11;
 // this module. Keep that stub in sync with every change here.
 PYBIND11_MODULE(startorch_cpp, m) {
     auto fn = m.def_submodule("file_names", "Centralized on-disk naming convention.");
-    fn.attr("BLOCK_META") = file_names::BLOCK_META;
     fn.attr("METADATA_TXT") = file_names::METADATA_TXT;
     fn.attr("METADATA_BIN") = file_names::METADATA_BIN;
-    fn.attr("DOC_LEN_LIST") = file_names::DOC_LEN_LIST;
-    fn.attr("DOC_LEN_META") = file_names::DOC_LEN_META;
     fn.attr("TERM_STRINGS") = file_names::TERM_STRINGS;
     fn.attr("TERM_INDEX") = file_names::TERM_INDEX;
     fn.attr("BLOCK_DOC_IDS") = file_names::BLOCK_DOC_IDS;

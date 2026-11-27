@@ -13,23 +13,17 @@ class file_names:
     """The on-disk file names shared with the C++ build. A submodule at runtime.
 
     Attributes:
-        BLOCK_META: Block-Max WAND block metadata file name.
         METADATA_TXT: Human-readable index metadata file name.
         METADATA_BIN: Binary index metadata file name, the file QueryEngine opens.
-        DOC_LEN_LIST: Document-length list file name.
-        DOC_LEN_META: Document-length summary file name.
-        TERM_STRINGS: Index format 3: every term's bytes, concatenated in sorted order.
-        TERM_INDEX: Index format 3: one 40-byte record per term, plus a sentinel.
-        BLOCK_DOC_IDS: Index format 3: each block's first doc id.
-        BLOCK_ADDRS: Index format 3: each block's start address in its posting file.
-        BLOCK_UBS: Index format 3: each block's BM25 upper bound.
-        DOC_LEN: Index format 3: one 16-bit length per document id.
+        TERM_STRINGS: Every term's bytes, concatenated in sorted order.
+        TERM_INDEX: One 40-byte record per term, plus a sentinel.
+        BLOCK_DOC_IDS: Each block's first doc id.
+        BLOCK_ADDRS: Each block's start address in its posting file.
+        BLOCK_UBS: Each block's BM25 upper bound.
+        DOC_LEN: One 16-bit length per document id.
     """
-    BLOCK_META: str
     METADATA_TXT: str
     METADATA_BIN: str
-    DOC_LEN_LIST: str
-    DOC_LEN_META: str
     TERM_STRINGS: str
     TERM_INDEX: str
     BLOCK_DOC_IDS: str

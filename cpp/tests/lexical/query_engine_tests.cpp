@@ -4,7 +4,6 @@
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/index_reader.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
-#include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/bm25.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/vbe.h"
@@ -623,26 +622,17 @@ namespace QueryEndToEndTest {
 
         fs::path tmp_path, block_dir, merge_dir;
 
-        // Writes doc_len_list.bin AND doc_len_meta.bin into merge_dir -
-        // merge_inverted_blocks now derives both paths from out_dir itself,
-        // so they must live alongside its other output rather than in a
-        // separate directory. total_docs/total_frequency are derived
-        // directly from entries, matching how construct_doc_len_list
-        // computes them during its own single pass.
-        void write_doc_len_list(const std::vector<std::pair<unsigned long long, unsigned int>>& entries) {
-            SafeFile out(merge_dir / file_names::DOC_LEN_LIST, "wb");
-            unsigned long long last = 0;
-            unsigned char buf[BUFFER_LIMIT];
-            unsigned long long total_frequency = 0;
+        // Document lengths for the merge, as (doc_id, length) entries; ids not
+        // listed have no tokens.
+        void set_doc_lens(const std::vector<std::pair<unsigned long long, unsigned int>>& entries) {
+            doc_lens.clear();
             for (auto [doc_id, len] : entries) {
-                int enc_len = vbe_encode(doc_id - last, buf);
-                fwrite(buf, sizeof(unsigned char), enc_len, out.get());
-                fwrite(&len, sizeof(len), 1, out.get());
-                last = doc_id;
-                total_frequency += len;
+                if (doc_id >= doc_lens.size()) doc_lens.resize(doc_id + 1, 0);
+                doc_lens[doc_id] = len;
             }
-            write_doc_len_meta(merge_dir / file_names::DOC_LEN_META, entries.size(), total_frequency);
         }
+
+        std::vector<unsigned int> doc_lens;
 
         // Terms are written in byte order, whatever order the test lists them
         // in: a real partial block is sorted (construct_inverted_blocks sorts
@@ -675,14 +665,24 @@ namespace QueryEndToEndTest {
         }
 
         fs::path build_index(float k1 = 1.2f, float b = 0.75f, int block_size = 128, size_t split_size = (1ull << 30)) {
-            merge_inverted_blocks(block_dir, merge_dir, k1, b, block_size, split_size);
+            BuildParams params;
+            params.k1 = k1;
+            params.b = b;
+            params.block_size = block_size;
+            params.split_size = split_size;
+            unsigned long long total_docs = 0, total_frequency = 0;
+            for (unsigned int len : doc_lens) {
+                if (len != 0) ++total_docs;
+                total_frequency += len;
+            }
+            merge_partial_blocks(block_dir, merge_dir, doc_lens, total_docs, total_frequency, params);
             return merge_dir / file_names::METADATA_BIN;
         }
     };
 
     TEST_F(QueryEndToEndTest, ReturnsTopKRankedAgainstIndependentBM25Reference) {
-        // doc_len_list: {0:3,1:2,2:4,3:1,4:2} -> N=5, avgdl=2.4.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        // Document lengths {0:3,1:2,2:4,3:1,4:2} -> N=5, avgdl=2.4.
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat",  {{0,1},{2,2},{4,1}}},
             {"dog",  {{1,1},{2,1}}},
@@ -721,7 +721,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ResultsAreNonIncreasingInScore) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat",  {{0,1},{2,2},{4,1}}},
             {"dog",  {{1,1},{2,1}}},
@@ -739,7 +739,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReturnsExactlyOneResultWhenOnlyOneDocumentMatches) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"bird", {{3,1}}},
         });
@@ -751,7 +751,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, DoesNotPadResultsWithSentinelsWhenKExceedsMatchCount) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"bird", {{3,1}}},
         });
@@ -763,7 +763,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReturnsExactlyKWhenMoreCandidatesExistThanK) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1},{2,2},{4,1}}},
         });
@@ -774,7 +774,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReturnsEmptyWhenNoQueryTermIsIndexed) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1}}},
         });
@@ -785,7 +785,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReturnsEmptyForEmptyQuery) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1}}},
         });
@@ -804,7 +804,7 @@ namespace QueryEndToEndTest {
         // posting into its own block, and "x"/"y" never share a doc_id, so
         // this path (check_block_max failing -> get_new_candidate ->
         // advance_one with std::less_equal) is exercised repeatedly.
-        write_doc_len_list({{0,2},{1,2},{2,2},{3,2},{4,2},{5,2}});
+        set_doc_lens({{0,2},{1,2},{2,2},{3,2},{4,2},{5,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"x", {{0,1},{2,1},{4,1}}},
             {"y", {{1,1},{3,1},{5,1}}},
@@ -823,7 +823,7 @@ namespace QueryEndToEndTest {
     // --- One engine, many queries ---
 
     TEST_F(QueryEndToEndTest, ReusedEngineMatchesFreshEnginesInOrder) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat",  {{0,1},{2,2},{4,1}}},
             {"dog",  {{1,1},{2,1}}},
@@ -849,7 +849,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReusedEngineHandlesMixOfMatchingAndNonMatchingQueries) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1},{2,2},{4,1}}},
         });
@@ -863,7 +863,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, ReusedEngineRespectsPerQueryK) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1},{2,2},{4,1}}},
         });
@@ -875,7 +875,7 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, QueryExhaustiveMatchesQuery) {
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2},{5,2},{6,5},{7,1}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2},{5,2},{6,5},{7,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat",  {{0,1},{2,2},{4,1},{6,3}}},
             {"dog",  {{1,1},{2,1},{5,2},{7,1}}},
@@ -902,9 +902,9 @@ namespace QueryEndToEndTest {
     }
 
     TEST_F(QueryEndToEndTest, EngineLoadsIndexAfterFolderIsRenamed) {
-        // metadata.bin keeps the build-time absolute folder path; the engine
-        // must still open an index whose folder was renamed afterwards.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        // metadata.bin stores no paths, and the engine finds every file next to
+        // it, so an index whose folder was renamed afterwards still opens.
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat", {{0,1},{2,2},{4,1}}},
             {"dog", {{1,1},{2,1}}},
@@ -920,37 +920,11 @@ namespace QueryEndToEndTest {
         EXPECT_EQ(after, before);
     }
 
-    TEST_F(QueryEndToEndTest, EngineReadsOnlyFormat3Files) {
-        // The build still writes format 2's files next to format 3's until
-        // lexical_opt's phase 5. Deleting them must not change any result:
-        // the engine reads term data and lengths from format 3 alone.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
-        write_raw_block_multi(file_names::partial_block_file_name(0), {
-            {"cat",  {{0,1},{2,2},{4,1}}},
-            {"dog",  {{1,1},{2,1}}},
-            {"bird", {{3,1}}},
-        });
-        fs::path meta_path = build_index(1.2f, 0.75f, /*block_size=*/1);
-        const std::vector<std::vector<std::string>> queries = {{"cat"}, {"cat", "dog"}, {"cat", "dog", "bird"}};
-        std::vector<QueryResult> before;
-        for (const auto& terms : queries) before.push_back(QueryEngine(meta_path).query(terms, 5).first);
-
-        fs::remove(merge_dir / file_names::BLOCK_META);
-        fs::remove(merge_dir / file_names::DOC_LEN_LIST);
-        fs::remove(merge_dir / file_names::DOC_LEN_META);
-
-        QueryEngine engine(meta_path);
-        for (size_t i = 0; i < queries.size(); i++) {
-            EXPECT_EQ(engine.query(queries[i], 5).first, before[i]) << "query " << i;
-            EXPECT_EQ(engine.query_exhaustive(queries[i], 5).first, before[i]) << "query " << i;
-        }
-    }
-
     TEST_F(QueryEndToEndTest, EngineLoadsAnIndexWhoseLastPostingFileIsEmpty) {
         // The merge decides to start a new posting file after writing a term,
         // so with a tiny split size its last posting file is empty. The engine
         // must still load and search such an index.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"cat",  {{0,1},{2,2},{4,1}}},
             {"dog",  {{1,1},{2,1}}},
@@ -1005,7 +979,7 @@ namespace QueryEngineConcurrencyTest {
 
             std::vector<std::pair<unsigned long long, unsigned int>> lengths;
             for (int d = 0; d < docs; d++) lengths.emplace_back(d, doc_len[d]);
-            write_doc_len_list(lengths);
+            set_doc_lens(lengths);
             write_raw_block_multi(file_names::partial_block_file_name(0), terms);
 
             // Every single term, every adjacent pair and triple, one unindexed term, and the empty query.

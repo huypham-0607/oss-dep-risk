@@ -1,5 +1,5 @@
 #include "startorch/lexical/build_index.h"
-#include "startorch/lexical/construct_doc_len_list.h"
+#include "startorch/lexical/doc_len_counter.h"
 #include "startorch/lexical/construct_inverted_blocks.h"
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/merge_inverted_blocks.h"
@@ -31,7 +31,6 @@ void build_index(
     logger.log("Started SPIMI pass, counting document lengths in the same pass.");
     DocLenCounter doc_lens;
     construct_inverted_blocks(token_dir, partial_dir, params.mem_limit, &doc_lens);
-    doc_lens.write(out_dir);
 
     merge_partial_blocks(
         partial_dir,

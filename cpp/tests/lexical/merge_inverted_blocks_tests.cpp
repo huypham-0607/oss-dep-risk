@@ -2,7 +2,6 @@
 #include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/lexical/index_format.h"
 #include "startorch/lexical/index_reader.h"
-#include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/construct_inverted_blocks.h"
 #include "startorch/lexical/build_index.h"
 #include "startorch/lexical/build_params.h"
@@ -18,8 +17,10 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
-#include <map>
 #include <limits>
+#include <map>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unistd.h>
@@ -118,30 +119,18 @@ namespace MergeInvertedBlocksTest {
             }
         }
 
-        // Writes doc_len_list.bin AND doc_len_meta.bin into merge_dir -
-        // merge_inverted_blocks now derives both paths from out_dir itself,
-        // so they must live alongside its other output rather than in a
-        // separate directory. total_docs/total_frequency are derived
-        // directly from entries, matching how construct_doc_len_list
-        // computes them during its own single pass.
-        void write_doc_len_list(const std::vector<std::pair<unsigned long long, unsigned int>>& entries) {
-            SafeFile out(merge_dir / file_names::DOC_LEN_LIST, "wb");
-            unsigned long long last = 0;
-            unsigned char buf[BUFFER_LIMIT];
-            unsigned long long total_frequency = 0;
+        // Document lengths for the merge, as (doc_id, length) entries; ids not
+        // listed have no tokens. The merge takes them in memory, as
+        // build_index passes the lengths it counted during the SPIMI pass.
+        void set_doc_lens(const std::vector<std::pair<unsigned long long, unsigned int>>& entries) {
+            doc_lens.clear();
             for (auto [doc_id, len] : entries) {
-                int enc_len = vbe_encode(doc_id - last, buf);
-                fwrite(buf, sizeof(unsigned char), enc_len, out.get());
-                fwrite(&len, sizeof(len), 1, out.get());
-                last = doc_id;
-                total_frequency += len;
+                if (doc_id >= doc_lens.size()) doc_lens.resize(doc_id + 1, 0);
+                doc_lens[doc_id] = len;
             }
-            write_doc_len_meta(merge_dir / file_names::DOC_LEN_META, entries.size(), total_frequency);
         }
 
-        fs::path doc_len_path() const {
-            return merge_dir / file_names::DOC_LEN_LIST;
-        }
+        std::vector<unsigned int> doc_lens;
 
         // Reads count postings starting at (file_index, start_addr).
         std::vector<std::pair<unsigned long long, unsigned int>> read_postings(
@@ -180,13 +169,42 @@ namespace MergeInvertedBlocksTest {
             return (size_t)ftell(fp.get());
         }
 
+        // Merges block_dir into merge_dir; returns the path of metadata.bin.
+        fs::path merge(
+            float k1 = 1.2f, float b = 0.75f, int block_size = 2, size_t split_size = (1ull << 30)
+        ) {
+            BuildParams params;
+            params.k1 = k1;
+            params.b = b;
+            params.block_size = block_size;
+            params.split_size = split_size;
+            unsigned long long total_docs = 0, total_frequency = 0;
+            for (unsigned int len : doc_lens) {
+                if (len != 0) ++total_docs;
+                total_frequency += len;
+            }
+            merge_partial_blocks(block_dir, merge_dir, doc_lens, total_docs, total_frequency, params);
+            return merge_dir / file_names::METADATA_BIN;
+        }
+
+        // Merges, then reads every term back through IndexReader.
         std::unordered_map<std::string, TermMeta> run_merge(
             float k1 = 1.2f, float b = 0.75f, int block_size = 2, size_t split_size = (1ull << 30)
         ) {
-            merge_inverted_blocks(block_dir, merge_dir, k1, b, block_size, split_size);
-            auto all = read_block_meta_file(merge_dir / file_names::BLOCK_META);
+            const IndexReader reader(merge(k1, b, block_size, split_size));
             std::unordered_map<std::string, TermMeta> out;
-            for (auto& [term, tm] : all) out[term] = tm;
+            for (const index_format::TermRecord& record : reader.terms()) {
+                TermMeta tm;
+                tm.term_ub = record.term_ub;
+                tm.end_addr = record.end_addr;
+                tm.doc_count = record.doc_count;
+                tm.file_index = record.file_index;
+                const auto doc_ids = reader.block_doc_ids(record);
+                const auto addrs = reader.block_addrs(record);
+                const auto ubs = reader.block_ubs(record);
+                for (size_t j = 0; j < doc_ids.size(); j++) tm.block_meta_list.emplace_back(doc_ids[j], addrs[j], ubs[j]);
+                out[std::string(reader.term_string(record))] = std::move(tm);
+            }
             return out;
         }
     };
@@ -195,7 +213,7 @@ namespace MergeInvertedBlocksTest {
         // Same 8-doc / 6-term / 3-shard corpus. Bound values below were
         // recomputed in float32 for IDF = ln((N - df + 0.5) / (df + 0.5) + 1).
         // doc lengths: [3,2,4,1,2,3,1,2] for docs 0..7 -> N=8, avgdl=2.25.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{4,2},{5,3},{6,1},{7,2}});
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{4,2},{5,3},{6,1},{7,2}});
 
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"alpha", {{0,1}}},
@@ -273,7 +291,7 @@ namespace MergeInvertedBlocksTest {
         // every term after its first. This shard has 3 terms in one
         // stream, none of which share a doc_id, so if the bug were back
         // only "aaa" would show up.
-        write_doc_len_list({{1,1},{2,1},{3,1}});
+        set_doc_lens({{1,1},{2,1},{3,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{1,1}}},
             {"bbb", {{2,1}}},
@@ -295,7 +313,7 @@ namespace MergeInvertedBlocksTest {
         // even when the duplicate arrives exactly when the block buffer is
         // already full (block_size=2 here: doc5 then doc10's first copy
         // exactly fill the buffer before doc10's second copy arrives).
-        write_doc_len_list({{5,2},{10,3}});
+        set_doc_lens({{5,2},{10,3}});
         write_raw_block(file_names::partial_block_file_name(0), "omega", {{5,1},{10,3}});
         write_raw_block(file_names::partial_block_file_name(1), "omega", {{10,2}});
 
@@ -321,7 +339,7 @@ namespace MergeInvertedBlocksTest {
     }
 
     TEST_F(MergeInvertedBlocksTest, EndAddrMarksExclusiveEndOfTermsByteRange) {
-        write_doc_len_list({{0,1},{1,1},{2,1}});
+        set_doc_lens({{0,1},{1,1},{2,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1}}},
             {"bbb", {{1,1},{2,1}}},
@@ -358,8 +376,8 @@ namespace MergeInvertedBlocksTest {
         }
     }
 
-    TEST_F(MergeInvertedBlocksTest, EmptyBlockDirProducesEmptyBlockMetaFile) {
-        write_doc_len_list({{0, 1}});
+    TEST_F(MergeInvertedBlocksTest, EmptyBlockDirProducesAnIndexWithNoTerms) {
+        set_doc_lens({{0, 1}});
         // No block_*.bin written at all.
 
         std::unordered_map<std::string, TermMeta> tm;
@@ -368,7 +386,7 @@ namespace MergeInvertedBlocksTest {
     }
 
     TEST_F(MergeInvertedBlocksTest, SplitSizeRoutesTermsAcrossMultiplePostingFiles) {
-        write_doc_len_list({{0,1},{1,1},{2,1}});
+        set_doc_lens({{0,1},{1,1},{2,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1}}},
             {"bbb", {{1,1}}},
@@ -411,13 +429,13 @@ namespace MergeInvertedBlocksTest {
     }
 
     TEST_F(MergeInvertedBlocksTest, MergeInvertedBlocksWritesMetadataFile) {
-        write_doc_len_list({{0,1},{1,1}});
+        set_doc_lens({{0,1},{1,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1}}},
             {"bbb", {{1,1}}},
         });
 
-        merge_inverted_blocks(block_dir, merge_dir, /*k1=*/1.3f, /*b=*/0.6f, /*block_size=*/4, /*split_size=*/(1ull << 20));
+        merge(/*k1=*/1.3f, /*b=*/0.6f, /*block_size=*/4, /*split_size=*/(1ull << 20));
 
         // write_metadata writes both a human-readable .txt and the
         // authoritative .bin twin read_metadata actually parses.
@@ -445,7 +463,7 @@ namespace MergeInvertedBlocksTest {
         // bounds lower than real query-time scores, so pruning could drop
         // documents. Doc ids 1 and 2 have no tokens here: doc_len_list spans
         // 4 slots but only 2 documents exist, 6 tokens total.
-        write_doc_len_list({{0,2},{3,4}});
+        set_doc_lens({{0,2},{3,4}});
         write_raw_block(file_names::partial_block_file_name(0), "omega", {{0,1},{3,2}});
 
         const float k1 = 1.2f, b = 0.75f;
@@ -470,7 +488,7 @@ namespace MergeInvertedBlocksTest {
         EXPECT_FLOAT_EQ(tm["omega"].term_ub, std::max(doc0, doc3));
     }
 
-    // --- Format 3 files, written alongside format 2 until lexical_opt's phase 5 ---
+    // --- The term, block and length files, read as raw bytes ---
 
     namespace {
         std::vector<unsigned char> read_file(const fs::path& path) {
@@ -498,40 +516,50 @@ namespace MergeInvertedBlocksTest {
         }
     }
 
-    TEST_F(MergeInvertedBlocksTest, Format3FilesDescribeTheSameIndexAsFormat2) {
+    TEST_F(MergeInvertedBlocksTest, IndexFilesMatchAnIndependentMergeOfThePartialBlocks) {
+        // The files are parsed here byte by byte, not through IndexReader, and
+        // checked against a merge the test does itself: every term in byte
+        // order, every block's postings, first doc id, address and bound, each
+        // term's end address and bound, and the lengths.
+        //
         // Doc id 4 has no tokens, so N (9) is not the document count (8).
-        // Two partial blocks, blocks of 2 postings, a posting file per term,
-        // and a non-ASCII term, which sorts after every ASCII one.
-        write_doc_len_list({{0,3},{1,2},{2,4},{3,1},{5,2},{6,3},{7,1},{8,2}});
+        // Two partial blocks, blocks of 2 postings, a new posting file after
+        // almost every term, a document whose "gamma" tokens are split across
+        // both partial blocks, and a non-ASCII term, which sorts after every
+        // ASCII one.
+        set_doc_lens({{0,3},{1,2},{2,4},{3,1},{5,2},{6,3},{7,1},{8,2}});
         const std::string accented = "\xc3\xa9t\xc3\xa9";
-        write_raw_block_multi(file_names::partial_block_file_name(0), {
-            {"alpha", {{0,1},{1,2},{2,1},{3,1}}},
-            {"beta",  {{1,1}}},
-            {"gamma", {{2,2},{3,1}}},
-            {"zeta",  {{0,3}}},
-        });
-        write_raw_block_multi(file_names::partial_block_file_name(1), {
-            {"alpha", {{5,1}}},
-            {"beta",  {{6,2}}},
-            {"gamma", {{5,1},{6,1},{7,1},{8,2}}},
-            {accented, {{8,1}}},
-        });
-
-        auto format2 = run_merge(/*k1=*/1.2f, /*b=*/0.75f, /*block_size=*/2, /*split_size=*/1);
-        const IndexMetadata meta = read_metadata(merge_dir / file_names::METADATA_BIN);
-
-        std::vector<std::string> expected_terms;
-        size_t expected_blocks = 0;
-        for (const auto& [term, tm] : format2) {
-            expected_terms.push_back(term);
-            expected_blocks += tm.block_meta_list.size();
+        using Shard = std::vector<std::pair<std::string, std::vector<std::pair<unsigned long long, unsigned int>>>>;
+        const std::vector<Shard> shards = {
+            {
+                {"alpha", {{0,1},{1,2},{2,1},{3,1}}},
+                {"beta",  {{1,1}}},
+                {"gamma", {{2,2},{3,1},{6,1}}},
+                {"zeta",  {{0,3}}},
+            },
+            {
+                {"alpha", {{5,1}}},
+                {"beta",  {{6,2}}},
+                {"gamma", {{5,1},{6,1},{7,1},{8,2}}},
+                {accented, {{8,1}}},
+            },
+        };
+        std::map<std::string, std::map<unsigned long long, unsigned int>> expected;  // byte order, like the index
+        for (size_t shard = 0; shard < shards.size(); shard++) {
+            write_raw_block_multi(file_names::partial_block_file_name(shard), shards[shard]);
+            for (const auto& [term, postings] : shards[shard]) {
+                for (auto [doc_id, freq] : postings) expected[term][doc_id] += freq;
+            }
         }
-        std::sort(expected_terms.begin(), expected_terms.end());
-        ASSERT_EQ(expected_terms.back(), accented);
+        ASSERT_EQ(expected.rbegin()->first, accented);
+        ASSERT_EQ(expected["gamma"][6], 2u) << "doc 6's gamma tokens come from both shards";
 
+        const float k1 = 1.2f, b = 0.75f;
+        const int block_size = 2;
+        const IndexMetadata meta = read_metadata(merge(k1, b, block_size, /*split_size=*/1));
         EXPECT_EQ(meta.n_docs, 9u);
-        EXPECT_EQ(meta.term_count, expected_terms.size());
-        EXPECT_EQ(meta.block_count, expected_blocks);
+        EXPECT_EQ(meta.avgdl, 2.25f) << "18 tokens over 8 documents";
+        EXPECT_EQ(meta.term_count, expected.size());
         EXPECT_GT(meta.posting_file_count, 1u);
         EXPECT_TRUE(fs::exists(merge_dir / file_names::posting_file_name(meta.posting_file_count - 1)));
         EXPECT_FALSE(fs::exists(merge_dir / file_names::posting_file_name(meta.posting_file_count)));
@@ -549,99 +577,118 @@ namespace MergeInvertedBlocksTest {
         EXPECT_EQ(records.back().string_offset, strings.size());
         EXPECT_EQ(records.back().first_block, meta.block_count);
 
-        for (size_t i = 0; i < expected_terms.size(); i++) {
+        size_t i = 0;
+        count_t expected_blocks = 0;
+        unsigned int previous_file = 0;
+        for (const auto& [term, postings] : expected) {
             const index_format::TermRecord& r = records[i];
-            const std::string term(strings.data() + r.string_offset, r.string_length);
-            ASSERT_EQ(term, expected_terms[i]) << "terms in byte order, at position " << i;
+            ASSERT_EQ(std::string(strings.data() + r.string_offset, r.string_length), term) << "position " << i;
+            EXPECT_EQ(r.doc_count, postings.size()) << term;
+            EXPECT_GE(r.file_index, previous_file) << term;
+            EXPECT_LT(r.file_index, meta.posting_file_count) << term;
+            previous_file = r.file_index;
 
-            const TermMeta& tm = format2.at(term);
-            EXPECT_EQ(r.doc_count, tm.doc_count) << term;
-            EXPECT_EQ(r.end_addr, tm.end_addr) << term;
-            EXPECT_EQ(r.file_index, tm.file_index) << term;
-            EXPECT_EQ(r.term_ub, tm.term_ub) << term;
+            const std::vector<std::pair<unsigned long long, unsigned int>> all(postings.begin(), postings.end());
+            const size_t blocks = (all.size() + block_size - 1) / block_size;
+            EXPECT_EQ(r.first_block, expected_blocks) << term;
+            ASSERT_EQ(records[i + 1].first_block - r.first_block, blocks) << term;
 
-            ASSERT_EQ(records[i + 1].first_block - r.first_block, tm.block_meta_list.size()) << term;
-            for (size_t j = 0; j < tm.block_meta_list.size(); j++) {
-                EXPECT_EQ(doc_ids[r.first_block + j], tm.block_meta_list[j].doc_id) << term << " block " << j;
-                EXPECT_EQ(addrs[r.first_block + j], tm.block_meta_list[j].start_addr) << term << " block " << j;
-                EXPECT_EQ(ubs[r.first_block + j], tm.block_meta_list[j].block_ub) << term << " block " << j;
+            float term_ub = 0.0f;
+            for (size_t j = 0; j < blocks; j++) {
+                const size_t begin = j * block_size, end = std::min(all.size(), begin + block_size);
+                const std::vector<std::pair<unsigned long long, unsigned int>> chunk(all.begin() + begin, all.begin() + end);
+                const count_t block = r.first_block + j;
+
+                EXPECT_EQ(doc_ids[block], chunk.front().first) << term << " block " << j;
+                EXPECT_EQ(read_postings(r.file_index, addrs[block], chunk.size()), chunk) << term << " block " << j;
+                float block_ub = 0.0f;
+                for (auto [doc_id, freq] : chunk) {
+                    block_ub = std::max(block_ub, calc_BM25(
+                        meta.n_docs, all.size(), static_cast<float>(freq), static_cast<float>(doc_lens[doc_id]),
+                        meta.avgdl, k1, b
+                    ));
+                }
+                EXPECT_FLOAT_EQ(ubs[block], block_ub) << term << " block " << j;
+                term_ub = std::max(term_ub, ubs[block]);
+                if (j + 1 == blocks) {
+                    EXPECT_EQ(read_postings_end_addr(r.file_index, addrs[block], chunk.size()), r.end_addr) << term;
+                }
             }
+            EXPECT_EQ(r.term_ub, term_ub) << term;
+            expected_blocks += blocks;
+            ++i;
         }
+        EXPECT_EQ(meta.block_count, expected_blocks);
 
-        std::vector<unsigned int> lengths;
-        read_doc_len_list(doc_len_path(), lengths);
-        const auto doc_lens = format3_body<doc_len_t>(merge_dir / file_names::DOC_LEN, index_format::DOC_LEN_MAGIC);
-        ASSERT_EQ(doc_lens.size(), meta.n_docs);
+        const auto lengths = format3_body<doc_len_t>(merge_dir / file_names::DOC_LEN, index_format::DOC_LEN_MAGIC);
         ASSERT_EQ(lengths.size(), meta.n_docs);
         for (size_t doc_id = 0; doc_id < lengths.size(); doc_id++) {
-            EXPECT_EQ(doc_lens[doc_id], lengths[doc_id]) << "doc " << doc_id;
+            EXPECT_EQ(lengths[doc_id], doc_lens[doc_id]) << "doc " << doc_id;
         }
-        EXPECT_EQ(doc_lens[4], 0u) << "the doc id with no tokens";
+        EXPECT_EQ(lengths[4], 0u) << "the doc id with no tokens";
     }
 
     TEST_F(MergeInvertedBlocksTest, FailedBuildLeavesNoMetadata) {
         // A document too long for doc_len_t fails the build after the term
         // files are written. metadata.bin comes last, so it must not exist:
         // the engine refuses a folder without it.
-        write_doc_len_list({{0, 70000}});
+        set_doc_lens({{0, 70000}});
         write_raw_block(file_names::partial_block_file_name(0), "aaa", {{0, 1}});
 
-        ASSERT_THROW(run_merge(), std::runtime_error);
+        ASSERT_THROW(merge(), std::runtime_error);
         EXPECT_TRUE(fs::exists(merge_dir / file_names::TERM_INDEX)) << "the build got past the term files";
         EXPECT_FALSE(fs::exists(merge_dir / file_names::METADATA_BIN));
         EXPECT_FALSE(fs::exists(merge_dir / file_names::METADATA_TXT));
     }
 
-    // --- load_index / read_term_df_mapping ---
+    // --- Opening the merged index / read_term_df_mapping ---
 
-    TEST_F(MergeInvertedBlocksTest, LoadIndexReturnsStoredParametersAndTerms) {
-        write_doc_len_list({{0,1},{1,2},{2,3}});
+    TEST_F(MergeInvertedBlocksTest, ReaderOpensTheMergedIndexWithItsParameters) {
+        set_doc_lens({{0,1},{1,2},{2,3}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1},{2,1}}},
             {"bbb", {{1,2},{2,2}}},
         });
-        merge_inverted_blocks(block_dir, merge_dir, /*k1=*/1.3f, /*b=*/0.6f, /*block_size=*/4, /*split_size=*/(1ull << 20));
+        const IndexReader reader(merge(/*k1=*/1.3f, /*b=*/0.6f, /*block_size=*/4, /*split_size=*/(1ull << 20)));
 
-        IndexMeta index = load_index(merge_dir / file_names::METADATA_BIN);
-
-        EXPECT_EQ(index.posting_dir, merge_dir);
-        EXPECT_EQ(index.k1, 1.3f);
-        EXPECT_EQ(index.b, 0.6f);
-        EXPECT_EQ(index.avgdl, 2.0f);  // 6 tokens over 3 documents
-        EXPECT_EQ(index.block_size, 4);
-        EXPECT_EQ(index.split_size, (1ull << 20));
-
-        auto expected = read_block_meta_file(merge_dir / file_names::BLOCK_META);
-        ASSERT_EQ(index.terms.size(), expected.size());
-        for (size_t i = 0; i < expected.size(); i++) {
-            EXPECT_EQ(index.terms[i].first, expected[i].first);
-            EXPECT_EQ(index.terms[i].second.doc_count, expected[i].second.doc_count);
-            EXPECT_EQ(index.terms[i].second.block_meta_list.size(), expected[i].second.block_meta_list.size());
+        EXPECT_EQ(reader.posting_dir(), merge_dir);
+        EXPECT_EQ(reader.metadata().k1, 1.3f);
+        EXPECT_EQ(reader.metadata().b, 0.6f);
+        EXPECT_EQ(reader.metadata().avgdl, 2.0f);  // 6 tokens over 3 documents
+        EXPECT_EQ(reader.metadata().block_size, 4);
+        EXPECT_EQ(reader.metadata().split_size, (1ull << 20));
+        ASSERT_EQ(reader.terms().size(), 2u);
+        for (const char* term : {"aaa", "bbb"}) {
+            const index_format::TermRecord* record = reader.find_term(term);
+            ASSERT_NE(record, nullptr) << term;
+            EXPECT_EQ(record->doc_count, 2u) << term;
+            EXPECT_EQ(reader.block_doc_ids(*record).size(), 1u) << term;
         }
     }
 
-    TEST_F(MergeInvertedBlocksTest, LoadIndexStillLoadsAfterIndexFolderIsRenamed) {
-        // The loader finds every index file next to metadata.bin, so a
-        // renamed index folder (e.g. full_en -> full-en) still loads.
-        write_doc_len_list({{0,1},{1,1}});
+    TEST_F(MergeInvertedBlocksTest, ReaderOpensTheIndexAfterItsFolderIsRenamed) {
+        // Every index file sits next to metadata.bin, which stores no paths,
+        // so a renamed index folder (e.g. full_en -> full-en) still opens.
+        set_doc_lens({{0,1},{1,1}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1}}},
             {"bbb", {{1,1}}},
         });
-        run_merge();
+        merge();
 
         fs::path renamed_dir = tmp_path / "renamed";
         fs::rename(merge_dir, renamed_dir);
-        ASSERT_FALSE(fs::exists(merge_dir / file_names::BLOCK_META));
+        ASSERT_FALSE(fs::exists(merge_dir));
 
-        IndexMeta index;
-        ASSERT_NO_THROW(index = load_index(renamed_dir / file_names::METADATA_BIN));
-        EXPECT_EQ(index.posting_dir, renamed_dir);
-        EXPECT_EQ(index.terms.size(), 2u);
+        std::unique_ptr<IndexReader> reader;
+        ASSERT_NO_THROW(reader = std::make_unique<IndexReader>(renamed_dir / file_names::METADATA_BIN));
+        EXPECT_EQ(reader->posting_dir(), renamed_dir);
+        EXPECT_EQ(reader->terms().size(), 2u);
+        EXPECT_NE(reader->find_term("bbb"), nullptr);
     }
 
     TEST_F(MergeInvertedBlocksTest, ReadTermDfMappingIsSortedByDescendingDf) {
-        write_doc_len_list({{0,1},{1,2},{2,3}});
+        set_doc_lens({{0,1},{1,2},{2,3}});
         write_raw_block_multi(file_names::partial_block_file_name(0), {
             {"aaa", {{0,1}}},
             {"bbb", {{0,1},{1,1},{2,1}}},
@@ -678,8 +725,6 @@ namespace MergeInvertedBlocksTest {
             fs::path root = tmp_path / name;
             fs::path token_dir = root / "tokens", partial_dir = root / "partial", posting_dir = root / "posting";
             fs::create_directories(token_dir);
-            fs::create_directories(partial_dir);
-            fs::create_directories(posting_dir);
 
             // Two token files, split halfway through doc_order.
             const size_t half = doc_order.size() / 2;
@@ -696,9 +741,11 @@ namespace MergeInvertedBlocksTest {
                 }
             }
 
-            construct_doc_len_list(token_dir, posting_dir);
-            construct_inverted_blocks(token_dir, partial_dir, /*mem_limit=*/600);
-            merge_inverted_blocks(partial_dir, posting_dir, 1.2f, 0.75f, /*block_size=*/4, /*split_size=*/64);
+            BuildParams params;
+            params.block_size = 4;
+            params.split_size = 64;     // several posting files
+            params.mem_limit = 600;     // several partial blocks
+            build_index(token_dir, partial_dir, posting_dir, params);
 
             EXPECT_GT(glob_files(partial_dir, "", file_names::PARTIAL_BLOCK_EXT).size(), 2u)
                 << name << ": mem_limit should force several partial blocks";
@@ -713,28 +760,21 @@ namespace MergeInvertedBlocksTest {
         fs::path sorted_dir = build("sorted", sorted_order);
         fs::path shuffled_dir = build("shuffled", shuffled_order);
 
-        auto read_bytes = [](const fs::path& path) {
-            std::ifstream in(path, std::ios::binary);
-            return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        // Every file, metadata.bin included: it stores no paths, and every
+        // other file depends only on the documents, not their order.
+        auto index_files = [](const fs::path& dir) {
+            std::map<std::string, std::vector<unsigned char>> files;
+            for (const auto& entry : fs::directory_iterator(dir)) files[entry.path().filename().string()] = read_file(entry.path());
+            return files;
         };
-
-        std::vector<std::string> files = {file_names::DOC_LEN_LIST, file_names::DOC_LEN_META, file_names::BLOCK_META};
-        std::vector<fs::path> posting_files = glob_files(sorted_dir, "posting_", ".bin");
-        ASSERT_GT(posting_files.size(), 1u) << "split_size should force several posting files";
-        for (const auto& path : posting_files) files.push_back(path.filename().string());
-        ASSERT_EQ(glob_files(shuffled_dir, "posting_", ".bin").size(), posting_files.size());
-
-        for (const auto& file : files) {
-            ASSERT_TRUE(fs::exists(shuffled_dir / file)) << file;
-            EXPECT_TRUE(read_bytes(sorted_dir / file) == read_bytes(shuffled_dir / file))
-                << file << " differs between sorted and shuffled doc order";
+        const auto sorted = index_files(sorted_dir);
+        const auto shuffled = index_files(shuffled_dir);
+        ASSERT_GT(glob_files(sorted_dir, "posting_", ".bin").size(), 1u) << "split_size should force several posting files";
+        ASSERT_EQ(sorted.size(), shuffled.size());
+        for (const auto& [name, bytes] : sorted) {
+            ASSERT_TRUE(shuffled.contains(name)) << name;
+            EXPECT_TRUE(shuffled.at(name) == bytes) << name << " differs between sorted and shuffled doc order";
         }
-
-        // metadata.bin stores each build's own folder, so compare parameters.
-        IndexMeta sorted_index = load_index(sorted_dir / file_names::METADATA_BIN);
-        IndexMeta shuffled_index = load_index(shuffled_dir / file_names::METADATA_BIN);
-        EXPECT_EQ(sorted_index.avgdl, shuffled_index.avgdl);
-        EXPECT_EQ(sorted_index.terms.size(), shuffled_index.terms.size());
     }
 }
 
@@ -786,33 +826,33 @@ namespace BuildIndexTest {
         }
     };
 
-    TEST_F(BuildIndexTest, MatchesThreeStepBuildByteForByte) {
+    TEST_F(BuildIndexTest, WritesExactlyTheIndexFiles) {
+        // No format 2 file (block_meta.bin, doc_len_list.bin, doc_len_meta.bin)
+        // and no stray file: the folder holds the six data files, metadata in
+        // both forms, and posting_file_count posting files.
         fs::path token_dir = write_tokens("tokens");
         BuildParams params;
         params.block_size = 4;
         params.split_size = 64;     // several posting files
         params.mem_limit = 600;     // several partial blocks
+        fs::path out = tmp_path / "posting";
+        build_index(token_dir, tmp_path / "partial", out, params);
 
-        // Three separate steps, two passes over the token stream.
-        fs::path three_partial = tmp_path / "three" / "partial", three_out = tmp_path / "three" / "posting";
-        fs::create_directories(three_partial);
-        fs::create_directories(three_out);
-        construct_doc_len_list(token_dir, three_out);
-        construct_inverted_blocks(token_dir, three_partial, params.mem_limit);
-        merge_inverted_blocks(three_partial, three_out, params);
+        const IndexMetadata meta = read_metadata(out / file_names::METADATA_BIN);
+        ASSERT_GT(meta.posting_file_count, 1u);
+        std::set<std::string> expected = {
+            file_names::METADATA_TXT, file_names::METADATA_BIN,
+            file_names::TERM_STRINGS, file_names::TERM_INDEX,
+            file_names::BLOCK_DOC_IDS, file_names::BLOCK_ADDRS, file_names::BLOCK_UBS,
+            file_names::DOC_LEN,
+        };
+        for (count_t i = 0; i < meta.posting_file_count; i++) expected.insert(file_names::posting_file_name(i));
 
-        // One entry point, one pass.
-        fs::path one_partial = tmp_path / "one" / "partial", one_out = tmp_path / "one" / "posting";
-        build_index(token_dir, one_partial, one_out, params);
+        std::set<std::string> written;
+        for (const auto& entry : fs::directory_iterator(out)) written.insert(entry.path().filename().string());
+        EXPECT_EQ(written, expected);
 
-        auto three = index_files(three_out);
-        auto one = index_files(one_out);
-        ASSERT_GT(three.size(), 6u) << "expected doc lengths, block meta, metadata and several posting files";
-        ASSERT_EQ(one.size(), three.size());
-        for (const auto& [name, bytes] : three) {
-            ASSERT_TRUE(one.contains(name)) << name;
-            EXPECT_TRUE(one[name] == bytes) << name << " differs between build_index and the three-step build";
-        }
+        EXPECT_NO_THROW(IndexReader{out / file_names::METADATA_BIN});
     }
 
     TEST_F(BuildIndexTest, RemovesPartialBlocksLeftByAnEarlierBuild) {

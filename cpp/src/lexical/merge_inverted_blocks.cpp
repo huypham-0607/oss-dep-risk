@@ -22,7 +22,6 @@
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/posting_list.h"
 #include "startorch/lexical/bm25.h"
-#include "startorch/lexical/construct_doc_len_list.h"
 #include "startorch/lexical/index_writer.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/vbe.h"
@@ -33,11 +32,9 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
-#include <limits>
+#include <optional>
 #include <queue>
 #include <stdexcept>
-#include <unordered_map>
-#include <optional>
 
 namespace fs = std::filesystem;
 
@@ -61,18 +58,6 @@ namespace {
         if (!in.read_vbe(value)) {
             throw std::runtime_error(std::format("Failed to read file {}.", in.path().string()));
         }
-    }
-
-    // Index format 2 stores some 64-bit in-memory counts as 32-bit values.
-    // Narrowing one that does not fit must fail, never wrap.
-    std::uint32_t to_format2_uint32(const count_t value, const char* what, const std::string& term) {
-        if (value > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::runtime_error(std::format(
-                "Term {}: {} {} does not fit index format 2's 32-bit field.",
-                term, what, value
-            ));
-        }
-        return static_cast<std::uint32_t>(value);
     }
 
     constexpr char METADATA_MAGIC[4] = {'S', 'T', 'M', 'D'};
@@ -224,8 +209,7 @@ private:
  *
  * block_ub is left as the saturation-only term (see bm25_saturation) -
  * the caller multiplies in IDF once df_t is known. BlockMeta.doc_id is
- * this block's absolute start_doc_id (delta-encoding only happens later,
- * at serialization - see write_block_meta_file).
+ * this block's absolute start_doc_id.
  *
  * @param bytes_written accumulator, incremented by the bytes actually written.
  */
@@ -272,7 +256,7 @@ size_t build_posting_list(
     const std::vector<unsigned int>& doc_len_list,
     BufferedWriter& out_file,
     const unsigned int file_index,
-    std::unordered_map<std::string,TermMeta>& term_meta_mapping,
+    TermMeta& term_meta,
     const int block_size,
     const float avgdl,
     const float k1,
@@ -291,7 +275,10 @@ size_t build_posting_list(
         }
     }
 
-    TermMeta& term_meta = term_meta_mapping[term];
+    // The caller reuses one TermMeta for every term, so the block list keeps
+    // its capacity instead of being reallocated 24.7M times on full-en.
+    term_meta.block_meta_list.clear();
+    term_meta.doc_count = 0;
     term_meta.file_index = file_index;
     PostingList buffer;
     size_t total_size = 0;
@@ -356,102 +343,6 @@ size_t build_posting_list(
     return total_size;
 }
 
-/**
- * @brief Serialize term_meta_mapping into a single consolidated file:
- * for each term, (term_size, term_bytes, term_ub, end_addr, doc_count,
- * file_index, block_count), followed by block_count blocks of
- * (delta<vbe>, start_addr, block_ub).
- *
- * file_index is written once per term, not once per block - every block
- * belonging to a term lands in the same posting_*.bin file, since
- * build_posting_list writes a whole term in one call (see TermMeta).
- *
- * No leading term count - read_block_meta_file reads until a clean EOF.
- *
- * Format 2 stores doc_count and block_count as 32-bit values. TermMeta holds
- * them as 64-bit, so they are narrowed here, and a value that does not fit
- * fails the build instead of wrapping silently.
- */
-void write_block_meta_file(
-    const fs::path& out_path,
-    const std::unordered_map<std::string, TermMeta>& term_meta_mapping
-) {
-    BufferedWriter out_file(out_path);
-
-    for (const auto& [term, term_meta] : term_meta_mapping) {
-        unsigned short term_size = term.size();
-        out_file.write(term_size);
-        out_file.fwrite(term.c_str(), sizeof(char), term_size);
-
-        out_file.write(term_meta.term_ub);
-        out_file.write(term_meta.end_addr);
-        std::uint32_t doc_count = to_format2_uint32(term_meta.doc_count, "doc_count", term);
-        out_file.write(doc_count);
-        out_file.write(term_meta.file_index);
-
-        std::uint32_t block_count = to_format2_uint32(term_meta.block_meta_list.size(), "block count", term);
-        out_file.write(block_count);
-
-        unsigned char vbe_buffer[BUFFER_LIMIT];
-        unsigned long long prev_start_doc_id = 0;
-        for (const BlockMeta& block : term_meta.block_meta_list) {
-            unsigned long long delta = block.doc_id - prev_start_doc_id;
-            prev_start_doc_id = block.doc_id;
-
-            int encode_length = vbe_encode(delta, vbe_buffer);
-            out_file.fwrite(vbe_buffer, sizeof(unsigned char), encode_length);
-            out_file.write(block.start_addr);
-            out_file.write(block.block_ub);
-        }
-    }
-}
-
-std::vector<std::pair<std::string, TermMeta>> read_block_meta_file(
-    const fs::path& in_path
-) {
-    BufferedReader in_file(in_path);
-    std::vector<std::pair<std::string, TermMeta>> result;
-
-    while (true) {
-        unsigned short term_size;
-        if (!in_file.read(term_size)) break;
-
-        std::string term(term_size, '\0');
-        fread_field(in_file, term.data(), sizeof(char), term_size);
-
-        TermMeta term_meta;
-        read_field(in_file, term_meta.term_ub);
-        read_field(in_file, term_meta.end_addr);
-        // Format 2 stores doc_count as 32-bit; read it at that width, then widen.
-        std::uint32_t doc_count;
-        read_field(in_file, doc_count);
-        term_meta.doc_count = doc_count;
-        read_field(in_file, term_meta.file_index);
-
-        std::uint32_t block_count;
-        read_field(in_file, block_count);
-        term_meta.block_meta_list.reserve(block_count);
-
-        doc_id_t cur_start_doc_id = 0;
-        for (std::uint32_t i = 0; i < block_count; i++) {
-            unsigned long long delta;
-            read_field_vbe(in_file, delta);
-            cur_start_doc_id += delta;
-
-            addr_t start_addr;
-            score_t block_ub;
-            read_field(in_file, start_addr);
-            read_field(in_file, block_ub);
-
-            term_meta.block_meta_list.emplace_back(cur_start_doc_id, start_addr, block_ub);
-        }
-
-        result.emplace_back(std::move(term), std::move(term_meta));
-    }
-
-    return result;
-}
-
 void write_metadata(const fs::path& out_path, const IndexMetadata& meta) {
     // Human-readable copy, for inspection only - never read back by
     // read_metadata.
@@ -471,7 +362,7 @@ void write_metadata(const fs::path& out_path, const IndexMetadata& meta) {
 
     // Binary twin - authoritative, exact, what read_metadata actually parses:
     // magic, format version, then the fields, at their declared widths. No
-    // paths: every index file sits next to metadata.bin (see load_index).
+    // paths: every index file sits next to metadata.bin (see IndexReader).
     fs::path bin_path = out_path;
     bin_path.replace_extension(file_names::METADATA_BIN_EXTENSION);
     BufferedWriter bin_file(bin_path, MIN_BUF_SIZE);
@@ -589,17 +480,17 @@ void merge_partial_blocks(
 
     logger.log("Started merging inverted index blocks.");
 
-    std::unordered_map<std::string, TermMeta> term_meta_mapping;
     size_t cur_disk_usage = 0;
     unsigned int file_index = 0;
 
     std::optional<BufferedWriter> out_file;
     out_file.emplace(out_dir / file_names::posting_file_name(file_index));
 
-    // Format 3's term and block files, appended one term at a time. Format 2's
-    // term_meta_mapping and block_meta.bin stay until lexical_opt's phase 5,
-    // because the engine reads them until phase 4.
+    // The term and block files, appended one finished term at a time: the
+    // heap yields terms in byte order, the order term_index.bin needs, so no
+    // term's metadata is kept once it is written.
     IndexWriter index_writer(out_dir);
+    TermMeta term_meta;
 
     while (!string_heap.empty()) {
         std::string term = string_heap.top().first;
@@ -617,14 +508,14 @@ void merge_partial_blocks(
             doc_len_list,
             *out_file,
             file_index,
-            term_meta_mapping,
+            term_meta,
             params.block_size,
             avgdl,
             params.k1,
             params.b,
             N
         );
-        index_writer.add_term(term, term_meta_mapping.at(term));
+        index_writer.add_term(term, term_meta);
 
         // Streams that still have data after being drained past `term` need
         // to go back into the heap under their new current term - otherwise
@@ -647,7 +538,6 @@ void merge_partial_blocks(
     out_file->close();
     out_file.reset();
 
-    write_block_meta_file(out_dir / file_names::BLOCK_META, term_meta_mapping);
     index_writer.finish();
     // Written from the same lengths the block bounds were computed with, so
     // doc_len.bin and N cannot disagree with the bounds.
@@ -669,44 +559,4 @@ void merge_partial_blocks(
     write_metadata(out_dir / file_names::METADATA_TXT, meta);
 
     logger.log("Finished writing metadata.");
-}
-
-void merge_inverted_blocks(
-    const fs::path& in_dir,
-    const fs::path& out_dir,
-    const BuildParams& params
-) {
-    params.validate();
-
-    std::vector<unsigned int> doc_len_list;
-    read_doc_len_list(out_dir / file_names::DOC_LEN_LIST, doc_len_list);
-    const auto [total_docs, total_frequency] = read_doc_len_meta(out_dir / file_names::DOC_LEN_META);
-
-    merge_partial_blocks(in_dir, out_dir, doc_len_list, total_docs, total_frequency, params);
-}
-
-void merge_inverted_blocks(
-    const fs::path& in_dir,
-    const fs::path& out_dir,
-    const float k1,
-    const float b,
-    const int block_size,
-    const size_t split_size
-) {
-    BuildParams params;
-    params.k1 = k1;
-    params.b = b;
-    params.block_size = block_size;
-    params.split_size = split_size;
-    merge_inverted_blocks(in_dir, out_dir, params);
-}
-
-IndexMeta load_index(const fs::path& meta_path) {
-    IndexMeta index;
-    static_cast<IndexMetadata&>(index) = read_metadata(meta_path);
-
-    // Every index file sits next to metadata.bin.
-    index.posting_dir = meta_path.parent_path();
-    index.terms = read_block_meta_file(index.posting_dir / file_names::BLOCK_META);
-    return index;
 }

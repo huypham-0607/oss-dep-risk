@@ -6,20 +6,12 @@
 #include "startorch/lexical/index_types.h"
 
 #include <filesystem>
-#include <string>
-#include <utility>
 #include <vector>
 
 /**
- * @brief Per-block BMW metadata.
- *
- * doc_id is this block's absolute start_doc_id - binary-searchable
- * directly, no reconstruction needed by callers. On disk, consecutive
- * blocks' start_doc_id are still delta+VBE encoded for space; the
- * delta<->absolute conversion happens at the serialization boundary
- * (write_block_meta_file encodes the delta, read_block_meta_file
- * reconstructs the absolute value), so every BlockMeta that ever exists in
- * memory - just-flushed or just-loaded - already holds an absolute doc_id.
+ * @brief Per-block BMW metadata, as the merge produces it: the block's first
+ * (absolute) doc id, its start address in the term's posting file, and its
+ * BM25 upper bound. IndexWriter stores each field in its own array.
  */
 struct BlockMeta {
     doc_id_t doc_id;
@@ -50,10 +42,7 @@ struct BlockMeta {
  * safe reads/seeks over this term's data without depending on adjacent
  * terms' placement.
  *
- * In memory, doc_count is 64-bit. block_meta.bin (index format 2) still
- * stores it, file_index and each term's block count as 32-bit values;
- * write_block_meta_file and read_block_meta_file convert explicitly, so the
- * file layout does not change with these types.
+ * IndexWriter turns one into a term record (index_format::TermRecord).
  */
 struct TermMeta {
     score_t term_ub;
@@ -67,15 +56,15 @@ struct TermMeta {
 
 /**
  * @brief Merge partial SPIMI blocks (construct_inverted_blocks output) into
- * a small, fixed number of final posting-data files plus one consolidated
- * BMW block-metadata file (out_dir / "block_meta.bin"), then metadata.
+ * the finished index in out_dir: the posting files (posting_NNNN.bin, split
+ * by split_size), the term and block files (IndexWriter, one term at a time,
+ * in byte order), doc_len.bin, and metadata.bin last.
  *
- * Document lengths come in as arguments. build_index passes the lengths it
- * counted during the SPIMI pass; merge_inverted_blocks loads them from files.
+ * Document lengths come in as arguments: build_index passes the lengths it
+ * counted during the SPIMI pass.
  *
  * @param in_dir directory containing partial block_*.bin files
- * @param out_dir directory to write posting_*.bin, block_meta.bin and
- * metadata into
+ * @param out_dir directory to write the index into
  * @param doc_len_list doc_id -> token count; its size is N
  * @param total_docs documents with at least one token
  * @param total_frequency tokens over all documents
@@ -88,32 +77,6 @@ void merge_partial_blocks(
     const unsigned long long total_docs,
     const unsigned long long total_frequency,
     const BuildParams& params
-);
-
-/**
- * @brief merge_partial_blocks with document lengths loaded from
- * out_dir/doc_len_list.bin and out_dir/doc_len_meta.bin (construct_doc_len_list
- * output). For the standalone app and tests; the Python build uses build_index.
- */
-void merge_inverted_blocks(
-    const std::filesystem::path& in_dir,
-    const std::filesystem::path& out_dir,
-    const BuildParams& params = {}
-);
-
-// Positional form of the above, kept for existing callers. No defaults here:
-// they live in BuildParams.
-void merge_inverted_blocks(
-    const std::filesystem::path& in_dir,
-    const std::filesystem::path& out_dir,
-    const float k1,
-    const float b,
-    const int block_size,
-    const size_t split_size
-);
-
-std::vector<std::pair<std::string, TermMeta>> read_block_meta_file(
-    const std::filesystem::path& in_path
 );
 
 /**
@@ -149,7 +112,7 @@ constexpr unsigned int METADATA_FORMAT_VERSION = index_format::VERSION;
  * encoding read_metadata parses.
  *
  * No paths are stored: every index file sits next to metadata.bin, which
- * load_index relies on.
+ * IndexReader relies on.
  *
  * @param out_path path to write the human-readable metadata file to; the
  * binary file is written alongside it with the same stem and a .bin extension
@@ -166,31 +129,5 @@ void write_metadata(const std::filesystem::path& out_path, const IndexMetadata& 
  * format (the message says to rebuild the index)
  */
 IndexMetadata read_metadata(const std::filesystem::path& in_path);
-
-/**
- * @brief Everything load_index reads to open an index: the metadata from
- * metadata.bin, plus every term's TermMeta from block_meta.bin.
- *
- * posting_dir is the folder holding metadata.bin, block_meta.bin,
- * doc_len_list.bin and posting_*.bin.
- */
-struct IndexMeta : IndexMetadata {
-    std::filesystem::path posting_dir;
-    std::vector<std::pair<std::string, TermMeta>> terms;
-};
-
-/**
- * @brief Open an index's format 2 term metadata: read metadata.bin at
- * meta_path, then block_meta.bin next to it. Only tests still use it, to
- * compare format 2 with format 3; the engine reads format 3 through
- * IndexReader. Goes in lexical_opt's phase 5, with block_meta.bin.
- *
- * Index files are resolved relative to meta_path's own folder: the merge
- * writes metadata into the posting folder itself, and metadata.bin stores no
- * paths, so a moved or renamed index folder still loads.
- *
- * @param meta_path path to the index's metadata.bin
- */
-IndexMeta load_index(const std::filesystem::path& meta_path);
 
 #endif
