@@ -136,7 +136,7 @@ void construct_inverted_blocks(
     std::unordered_map<std::string, PostingList> posting_list_mapping;
     std::vector<std::string> dictionary;
 
-    std::vector<fs::path> token_streams = glob_files(in_dir, "", file_names::PARTIAL_BLOCK_EXT);
+    std::vector<fs::path> token_streams = glob_files(in_dir, file_names::TOKEN_FILE_PREFIX, file_names::PARTIAL_BLOCK_EXT);
     sort(token_streams.begin(), token_streams.end());
 
     logger.log("Started building inverted index blocks.");

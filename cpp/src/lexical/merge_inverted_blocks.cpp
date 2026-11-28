@@ -459,7 +459,7 @@ void merge_partial_blocks(
     );
     unsigned long long N = doc_len_list.size();
 
-    std::vector<fs::path> in_paths = glob_files(in_dir, "", file_names::PARTIAL_BLOCK_EXT);
+    std::vector<fs::path> in_paths = glob_files(in_dir, file_names::PARTIAL_BLOCK_PREFIX, file_names::PARTIAL_BLOCK_EXT);
     sort(in_paths.begin(), in_paths.end());
 
 

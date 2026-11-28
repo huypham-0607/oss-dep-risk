@@ -8,6 +8,25 @@ from startorch.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def invalidate_index(p: Profile) -> None:
+    """Removes a profile's metadata files, so its index no longer loads until rebuilt.
+
+    The engine and the verifier both refuse a folder without metadata.bin. Every
+    other index file is left to build_index, which removes them before writing.
+
+    Args:
+        p: The profile whose index to invalidate.
+    """
+    removed = []
+    for name in (startorch_cpp.file_names.METADATA_BIN, startorch_cpp.file_names.METADATA_TXT):
+        path = p.posting_dir / name
+        if path.exists():
+            path.unlink()
+            removed.append(name)
+    if removed:
+        logger.info(f"Removed {', '.join(removed)} from {p.posting_dir}: the old index no longer loads.")
+
+
 class PostingBuilder:
     """Builds a profile's index from its source documents.
 
@@ -33,12 +52,19 @@ class PostingBuilder:
         The tokenizer's DuckDB connection is closed before the C++ build starts,
         so its memory is not held through the build.
 
+        The old index stops loading first: its metadata.bin is removed before the
+        tokenizer replaces the lookup. Otherwise a build that failed after that
+        point would leave the old index loadable next to a new lookup, which after
+        a corpus change maps its doc ids to the wrong documents. build_index then
+        removes the rest of the old index and writes metadata.bin last.
+
         Raises:
             ValueError: If a build parameter is out of range, or a token is
                 longer than 65,535 bytes.
             RuntimeError: If the C++ build cannot read or write its files.
         """
         p = self.profile
+        invalidate_index(p)
         tokenizer = Tokenizer()
         try:
             tokenizer.get_token(profile_source(p), p.token_dir, p.lookup_file, p.spill_dir)

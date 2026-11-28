@@ -24,10 +24,15 @@ namespace file_names {
     inline constexpr const char* BLOCK_UBS = "block_ubs.bin";
     inline constexpr const char* DOC_LEN = "doc_len.bin";
 
-    // Extension used when globbing a directory for partial SPIMI input
-    // files (block_*.bin / token_*.bin) - matched by extension only, not
-    // by the exact filename.
+    // Extension of token, partial block and posting files.
     inline constexpr const char* PARTIAL_BLOCK_EXT = ".bin";
+
+    // Prefixes each stage globs its input by. Each stage reads exactly the
+    // files its predecessor writes, and the build deletes exactly those, so a
+    // stray .bin file in a folder is never read as input.
+    inline constexpr const char* TOKEN_FILE_PREFIX = "token_";      // the tokenizer's token_NNNN.bin
+    inline constexpr const char* PARTIAL_BLOCK_PREFIX = "block_";   // SPIMI's block_NNNN.bin
+    inline constexpr const char* POSTING_FILE_PREFIX = "posting_";  // the merge's posting_NNNN.bin
 
     // posting_XXXX.bin - one of the merge's final posting-data output files
     // (merge_partial_blocks), split by split_size.

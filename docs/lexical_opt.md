@@ -292,11 +292,18 @@ only ever follows complete files.
 Only after the whole test suite passes (§5). The user runs every step that writes under `/data`. Order: msmarco,
 then math-en, then full-en. Commands run from `python/` unless they `cd` elsewhere.
 
-**What a rebuild touches.** `build-posting` reruns the tokenizer, which deletes the old token files, then writes a
-fresh token stream and the new `lookup/doc_ids.bin`. `build_index` then deletes the old partial blocks, and
-overwrites `posting_*.bin`, `metadata.bin` and `metadata.txt` in place, next to the six new data files. The format 2
-files (`block_meta.bin`, `doc_len_list.bin`, `doc_len_meta.bin`, `lookup/doc_id_lookup.bin`) keep their names, so
-nothing overwrites them: they stay until step 6 deletes them. `/data` has 468 GB free, enough for every step.
+**What a rebuild touches,** in order:
+1. `build-posting` first removes the old `metadata.bin` and `metadata.txt`, so the old index no longer loads.
+2. The tokenizer writes the new `lookup/doc_ids.bin`, deletes the old token files, and writes a fresh token stream.
+3. `build_index` checks that the token stream exists (if not, it fails with nothing deleted), then removes the old
+   index files it writes itself: the posting files and the six data files. It also removes the old partial blocks.
+4. SPIMI and the merge write the new index, and `metadata.bin` comes last.
+
+A build interrupted at any point therefore leaves a folder the engine and the verifier refuse, never one that looks
+finished. SPIMI reads only `token_*.bin` and the merge only `block_*.bin`, so stray files in those folders are never
+read. The format 2 files (`block_meta.bin`, `doc_len_list.bin`, `doc_len_meta.bin`, `lookup/doc_id_lookup.bin`) are
+not the build's to delete: they stay until step 6 deletes them. This order was fixed on 2026-11-27, after msmarco
+was rebuilt; before then, the build overwrote files in place and left the old `metadata.bin` until the end. `/data` has 468 GB free, enough for every step.
 
 **Why the posting files are copied.** They are overwritten in place, and they should come out byte-identical. A
 copy of the old ones shows whether they did and, if not, exactly where they differ (`diff_postings.py`, below), and
@@ -361,6 +368,12 @@ cd -
 uv run startorch build-posting --profile math-en
 uv run startorch verify-index --profile math-en
 ```
+
+- **Result (2026-11-27):** valid (489,739 terms, 1,322,914 blocks, N = 3,794,495, one posting file), and the new lookup
+  lists the August lookup's raw ids in the same order.
+- **msmarco and math-en were built before the stale-file fix** and need no rebuild: the fix changes what a build
+  deletes and which inputs it reads, not what it writes. Neither folder had a stray `.bin` input or a leftover
+  posting file, so both indexes are what the fixed build would write.
 
 engr-en is also format 1 (August), and has no step here. Rebuild it the same way, or delete
 `/data/scholar_rank/posting/engr-en` if it is no longer needed.
@@ -661,6 +674,22 @@ changed, for the user to review and commit.
     paragraph, `deployment.md`'s file list and memory figures, and `mem_limit` in `compose.yaml`, set from the
     measurements as in the note below. `bmw_technical_report.md` describes the format 2 benchmark and is left to
     its author.
+  - **msmarco rebuilt by the user (2026-11-27);** results in §3.7, step 2.
+  - **Stale-file audit (2026-11-27),** after a question about leftover posting files. Fixed before full-en:
+    - `build_index` removed none of an earlier index's files, so a rebuild with fewer posting files left the extra
+      ones behind, unnoticed by the verifier and the searches, and an interrupted rebuild kept the old
+      `metadata.bin` next to half-written files. It now removes `metadata.bin`/`.txt` first, then the posting files
+      and the six data files, and only after checking that the token stream exists.
+    - `PostingBuilder.build()` now removes the metadata before the tokenizer replaces the lookup. Otherwise a build
+      failing after that point left the old index loadable with a new lookup, which after a corpus change maps
+      doc ids to the wrong documents.
+    - SPIMI read every `.bin` in the token folder, and the merge every `.bin` in the partial folder, while the
+      build deleted only `token_*`/`block_*`. Each now reads only its own prefix. `build_index` also refuses a
+      partial folder that is the index folder, where `block_*.bin` would match the three block files.
+    - Tests: six in `BuildIndexTest` (five of them fail on the old code), and `test_build_posting.py` (two, the
+      first fails without the Python change). `ctest` 261/261, `uv run pytest` 179 passed.
+    - Noted, not fixed: `gen-works-subset` and `ingest` keep files a re-run does not write
+      (`data_pipeline.md`, "Known issues"). Partial blocks stay after a successful build (53 GB on full-en).
 
 | Phase | What | Main files | Tests added or changed |
 |---|---|---|---|

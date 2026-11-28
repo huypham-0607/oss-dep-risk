@@ -884,6 +884,125 @@ namespace BuildIndexTest {
         EXPECT_THROW(build_index(tmp_path / "missing", tmp_path / "partial", tmp_path / "out", params), std::invalid_argument);
         EXPECT_FALSE(fs::exists(tmp_path / "out"));
     }
+
+    // --- Rebuilding over an existing index ---
+
+    TEST_F(BuildIndexTest, RebuildWithFewerPostingFilesLeavesNoneBehind) {
+        // The first build splits into many posting files, the rebuild into one.
+        // The old posting_0001.bin and later must go: the verifier and searches
+        // ignore files past posting_file_count, so leftovers would go unnoticed.
+        fs::path token_dir = write_tokens("tokens");
+        fs::path out = tmp_path / "posting", partial = tmp_path / "partial";
+        BuildParams many;
+        many.block_size = 4;
+        many.split_size = 64;
+        build_index(token_dir, partial, out, many);
+        ASSERT_GT(read_metadata(out / file_names::METADATA_BIN).posting_file_count, 2u);
+
+        BuildParams one = many;
+        one.split_size = size_t(1) << 30;
+        build_index(token_dir, partial, out, one);
+        EXPECT_EQ(read_metadata(out / file_names::METADATA_BIN).posting_file_count, 1u);
+        EXPECT_EQ(glob_files(out, file_names::POSTING_FILE_PREFIX, ".bin").size(), 1u);
+
+        fs::path fresh = tmp_path / "fresh";
+        build_index(token_dir, tmp_path / "fresh_partial", fresh, one);
+        EXPECT_TRUE(index_files(out) == index_files(fresh)) << "a rebuild must equal a build into an empty folder";
+    }
+
+    TEST_F(BuildIndexTest, FailedRebuildLeavesAnIndexThatDoesNotLoad) {
+        // The rebuild fails after the term files are written: one document has
+        // more tokens than doc_len_t holds. The earlier build's metadata.bin
+        // must not survive, or the half-written folder would load as finished.
+        fs::path out = tmp_path / "posting", partial = tmp_path / "partial";
+        build_index(write_tokens("tokens"), partial, out, BuildParams{});
+        ASSERT_TRUE(fs::exists(out / file_names::METADATA_BIN));
+
+        fs::path long_doc = tmp_path / "long_doc";
+        fs::create_directories(long_doc);
+        {
+            SafeFile fp(long_doc / "token_0000.bin", "wb");
+            const unsigned long long doc = 0;
+            const std::string term = "x";
+            const unsigned short term_size = term.size();
+            for (int i = 0; i < 70000; i++) {
+                fwrite(&doc, sizeof(doc), 1, fp.get());
+                fwrite(&term_size, sizeof(term_size), 1, fp.get());
+                fwrite(term.c_str(), sizeof(char), term_size, fp.get());
+            }
+        }
+        EXPECT_THROW(build_index(long_doc, partial, out, BuildParams{}), std::runtime_error);
+
+        EXPECT_FALSE(fs::exists(out / file_names::METADATA_BIN));
+        EXPECT_FALSE(fs::exists(out / file_names::METADATA_TXT));
+        EXPECT_THROW(IndexReader{out / file_names::METADATA_BIN}, std::runtime_error);
+    }
+
+    TEST_F(BuildIndexTest, MissingTokenStreamFailsBeforeDeletingAnything) {
+        fs::path out = tmp_path / "posting", partial = tmp_path / "partial";
+        build_index(write_tokens("tokens"), partial, out, BuildParams{});
+        const auto before = index_files(out);
+        const auto partials = glob_files(partial, file_names::PARTIAL_BLOCK_PREFIX, ".bin");
+
+        fs::create_directories(tmp_path / "empty");
+        for (const fs::path& token_dir : {tmp_path / "missing", tmp_path / "empty"}) {
+            try {
+                build_index(token_dir, partial, out, BuildParams{});
+                ADD_FAILURE() << token_dir << ": a build without token files must fail";
+            } catch (const std::runtime_error& e) {
+                EXPECT_NE(std::string(e.what()).find("nothing was deleted"), std::string::npos) << e.what();
+            }
+            EXPECT_TRUE(index_files(out) == before) << token_dir << ": the index must be untouched";
+            EXPECT_EQ(glob_files(partial, file_names::PARTIAL_BLOCK_PREFIX, ".bin"), partials) << token_dir;
+        }
+        EXPECT_NO_THROW(IndexReader{out / file_names::METADATA_BIN});
+    }
+
+    TEST_F(BuildIndexTest, RebuildKeepsFilesItDoesNotWrite) {
+        // Format 2 leftovers and anything else in the index folder are not the
+        // build's to delete (lexical_opt.md §3.7 removes them explicitly).
+        fs::path out = tmp_path / "posting";
+        fs::create_directories(out);
+        for (const char* name : {"block_meta.bin", "doc_len_list.bin", "notes.txt"}) {
+            std::ofstream(out / name) << "not the build's";
+        }
+        build_index(write_tokens("tokens"), tmp_path / "partial", out, BuildParams{});
+        for (const char* name : {"block_meta.bin", "doc_len_list.bin", "notes.txt"}) {
+            EXPECT_EQ(read_bytes(out / name), "not the build's") << name;
+        }
+    }
+
+    TEST_F(BuildIndexTest, StrayBinFilesInTheInputFoldersAreNotRead) {
+        // SPIMI reads only token_*.bin and the merge only block_*.bin, the
+        // files the build itself deletes and rewrites. A stray .bin of garbage
+        // in either folder would otherwise be parsed as input.
+        fs::path token_dir = write_tokens("tokens");
+        BuildParams params;
+        params.block_size = 4;
+        fs::path clean = tmp_path / "clean";
+        build_index(token_dir, tmp_path / "clean_partial", clean, params);
+
+        fs::path partial = tmp_path / "partial";
+        fs::create_directories(partial);
+        std::ofstream(token_dir / "notes.bin", std::ios::binary) << "garbage that is not a token stream";
+        std::ofstream(partial / "stray.bin", std::ios::binary) << "garbage that is not a partial block";
+        fs::path out = tmp_path / "posting";
+        ASSERT_NO_THROW(build_index(token_dir, partial, out, params));
+
+        EXPECT_TRUE(index_files(out) == index_files(clean));
+        EXPECT_TRUE(fs::exists(partial / "stray.bin")) << "not the build's to delete";
+    }
+
+    TEST_F(BuildIndexTest, RefusesAPartialFolderThatIsTheIndexFolder) {
+        // The stale-partials cleanup deletes block_*.bin, which in the index
+        // folder would match block_doc_ids.bin, block_addrs.bin and block_ubs.bin.
+        fs::path out = tmp_path / "posting";
+        build_index(write_tokens("tokens"), tmp_path / "partial", out, BuildParams{});
+        const auto before = index_files(out);
+
+        EXPECT_THROW(build_index(tmp_path / "tokens", out, out, BuildParams{}), std::runtime_error);
+        EXPECT_TRUE(index_files(out) == before);
+    }
 }
 
 namespace BuildParamsTest {
