@@ -31,9 +31,11 @@ class SearchResult:
 class Searcher:
     """One profile's index, loaded once, answering many queries.
 
-    Construction loads the whole index (about 14 s and 6.7 GiB of memory on
-    full-en). Results carry raw ids (OpenAlex ids, or MS MARCO pids), mapped
-    back through the profile's doc_id lookup.
+    Construction maps the index files instead of reading them in: on full-en it
+    takes about 20 ms, and the whole process holds about 0.1 GiB of heap. Searches
+    read index pages from disk as needed, so the first few are slower. Results
+    carry raw ids (OpenAlex ids, or MS MARCO pids), mapped back through the
+    profile's doc_id lookup.
 
     Attributes:
         profile: The profile whose index is loaded.

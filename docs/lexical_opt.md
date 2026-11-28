@@ -8,10 +8,10 @@ Two changes to the lexical side, planned together:
 - **B. The doc-id lookup without a signed 32-bit column.** The lookup drops its `mapped_id` column, which is the
   nearest overflow limit in the system.
 
-Status: design complete, implementation plan agreed (§7), implementation not started. Work happens on the
-`lexical-opt` branch. Written 2026-11-24, updated 2026-11-26.
-All counts below were measured on the full-en index (345,897,793 documents). Sizes marked "estimate" are not
-measured yet.
+Status: implemented on the `lexical-opt` branch; msmarco, math-en and full-en are rebuilt and checked (§3.7), and
+the results are in §5.5. Still to do: measure on the OptiPlex, and deploy. Written 2026-11-24, updated 2026-11-28.
+All counts below were measured on the full-en index (345,897,793 documents). Except for results dated after the
+rebuild, "now" and "today" mean format 2, before this change.
 
 **Why now.** Startorch is moving to a self-hosted Dell OptiPlex 7060 Micro: 16 GB of RAM, shared with other
 projects. Today the engine holds 6.7 GiB of heap for as long as it runs, and peaks at 8.7 GiB while loading. On
@@ -22,16 +22,19 @@ posting files depend on.
 
 ## 1. Summary
 
-| | Now (measured) | After (estimate) |
+| | Format 2 (measured) | Format 3 (measured, §5.5) |
 |---|---|---|
-| Heap held while serving | 6.7 GiB | well under 1 GiB |
-| Peak while loading | 8.7 GiB | about the same as serving |
-| Load time | 14 to 16 s | about 1 s: files are mapped, not parsed |
+| Heap after the load (whole process) | 6.65 GiB | 0.06 to 0.10 GiB |
+| Heap after every query pass (whole process) | 6.7 GiB* | 0.14 to 0.17 GiB |
+| Peak resident memory while loading | 8.7 GiB | 0.17 GiB (common set's run) |
+| Load time | 14.2 to 15.0 s | 17 to 32 ms |
 | Term and block metadata | 5.3 GiB of heap | 2.87 GiB of files, paged in on demand |
 | Document lengths | 1.29 GiB of heap | 0.64 GiB file, paged in on demand |
 | Doc-id lookup | 3.87 GiB file, signed 32-bit `mapped_id` | 2.58 GiB file, no `mapped_id` column |
 | Merge memory during a build | Holds every term's metadata until the end | One term at a time |
 | Posting files (44.4 GiB) | memory-mapped | unchanged |
+
+\* Excludes the very common set, where memory pressure had pushed some heap out of RAM: 2.0 GiB was still resident.
 
 There is no converter. The build writes the new files directly, and every existing index is rebuilt.
 
@@ -354,7 +357,7 @@ cd -
 ```
 
 - **Expected:** MRR@10 0.1924807272479192 and Recall@1000 0.8778, the values since round 1's IDF change
-  (`refractor.md` §2). The `mrr10.txt`, `recall1000.txt` and `ms_mrr10.tsv` that step 0 saved are older, from
+  (recorded in `refractor.md`, now only in git history). The `mrr10.txt`, `recall1000.txt` and `ms_mrr10.tsv` that step 0 saved are older, from
   2026-08-16, before that change: 0.19256867694546775, with 6,842 of 6,980 top-10s identical to today's. They
   do not describe format 2 on the current index.
 - **Result (2026-11-27):** MRR@10 0.1924807272479192 and Recall@1000 0.8778, as expected. The verifier passes, the
@@ -378,7 +381,7 @@ uv run startorch verify-index --profile math-en
 engr-en is also format 1 (August), and has no step here. Rebuild it the same way, or delete
 `/data/scholar_rank/posting/engr-en` if it is no longer needed.
 
-**4. full-en** (several hours; neither the tokenizer nor the build time is on record). Close anything else using
+**4. full-en** (about 68 minutes on the workstation). Close anything else using
 much memory first. The build should need less than before, because the merge no longer keeps every term's metadata.
 
 ```bash
@@ -393,7 +396,20 @@ uv run python $R/diff_postings.py /data/scholar_rank/posting/full-en-cached/post
   each named by the term and block it falls in, plus files present on one side only. Keep `full-en-cached/` and
   bring the output back before going on. A changed file size shifts every later byte, so only that file's first
   region is meaningful.
-- `time` reports the wall time; the log keeps the build's own timings. Note both in §5.4.
+- **Keep the log small:** DuckDB's progress bar can make it very large. To record the time, read the last lines with
+  `tail -c 500`, or run `time` without `tee`.
+- **Result (2026-11-27, reported by the user; the verifier was rerun on 2026-11-28):** all step 4 checks pass. The
+  index is valid (24,698,967 terms, 93,937,047 blocks, 47 posting files), the new lookup lists the same raw ids in
+  the same order, and the old and new posting files are identical. So the rollback copy is valid.
+- **Build time: about 68 minutes,** worked out from file times because the log was not kept:
+
+  | Stage | Time |
+  |---|---|
+  | Scan and sort ids | under a minute (estimate: the whole lookup stage took 30 s when last timed) |
+  | Write the lookup | 27 s |
+  | Tokenize (202 files) | 34 min |
+  | SPIMI (202 partial blocks) | 20.5 min |
+  | Merge, lengths and metadata | 12 min |
 
 **5. Measure** (§5.3), on the workstation now and on the OptiPlex later:
 
@@ -404,6 +420,10 @@ uv run python .tmp/lexical_baseline/compare_top10.py .tmp/lexical_baseline/forma
 
 The first command records load time, heap and latency for format 3, the same way as §5.4. The second compares
 every saved top 10, full-en included, against format 2's. Then run a handful of full-en queries through the site.
+
+- **Result (2026-11-27):** all 2,000 saved top 10s are identical to format 2's, in the same order: 1,000 from
+  msmarco and 200 from each of the five full-en sets. Speed and memory are in §5.5. Searching through the site and
+  measuring on the OptiPlex are still to do.
 
 **6. Clean up,** once everything above checks out:
 
@@ -576,10 +596,75 @@ What the numbers say:
 - **Cold searches today are cheap,** because the term map and lengths are already in the heap; only posting and
   lookup pages fault in. After Change A, the term dictionary, block arrays and lengths fault in too.
 
+### 5.5 Results: format 3, measured 2026-11-27
+
+The same script, method, machine and queries as §5.4, at commit `f5476e2`. Raw results are in `format3/`, next to the
+baseline. One run of each, on different days, so small differences may be noise. **Every top 10 is identical to
+format 2's (2,000 queries).**
+
+**Loading full-en:** 17 to 32 ms (was 14.2 to 15.0 s). Heap (`RssAnon`, whole process) is 0.06 to 0.10 GiB after the
+load (was 6.65 GiB), and 0.14 to 0.17 GiB after every pass. msmarco: 35 ms, 0.05 GiB.
+
+| Query set | Cold k=10 p50 / p95 | Warm k=10 p50 / p95 / p99 | Warm k=100 p50 / p95 / p99 | Mapped pages at the end (`RssFile`) |
+|---|---|---|---|---|
+| msmarco, dev | 2.41 / 17.8 ms | 1.86 / 15.2 / 31.2 ms | 3.57 / 23.0 / 42.9 ms | 0.85 GiB |
+| full-en, short random | 4.85 / 35.9 ms | 0.01 / 0.0 / 0.2 ms | 0.01 / 0.1 / 0.3 ms | 0.96 GiB |
+| full-en, random | 5.71 / 30.4 ms | 0.03 / 0.2 / 0.6 ms | 0.04 / 0.3 / 1.5 ms | 1.82 GiB |
+| full-en, rare | 8.48 / 39.9 ms | 0.02 / 0.0 / 0.0 ms | 0.02 / 0.0 / 0.0 ms | 0.91 GiB |
+| full-en, common | 9.58 / 38.1 ms | 0.83 / 4.7 / 12.4 ms | 1.58 / 6.7 / 16.3 ms | 2.06 GiB |
+| full-en, very common | 577 / 1,296 ms | 530 / 1,232 / 1,803 ms | 569 / 1,360 / 2,143 ms | 17.1 GiB |
+
+What changed:
+- **Warm searches are as fast or faster where they take real time.** At k=10, the median is 9% lower on the common
+  set and 31% lower on the very common set (its slowest query went from 3.9 s to 2.6 s). We expected the very common
+  set to barely change. A likely reason is the smaller length table (16-bit instead of 32-bit), which is read for
+  every scored document, but this has not been tested separately.
+- **Warm lookups cost a little more.** The rare set's median went from 4 to 20 µs: a binary search in mapped files is
+  slower than a hash table in the heap. At this size, it does not matter to users.
+- **Cold full-en searches are slower, mainly in the tail,** except on the very common set. This is the main
+  trade-off. At k=10, p95 went from 6 to 36 ms on the short random set, 12 to 30 ms on random, 10 to 40 ms on rare,
+  and 19 to 38 ms on common. The slowest cold common query went from 89 to 301 ms. A cold search must now also read
+  the dictionary, block arrays and lengths from disk. This is on NVMe; on a slower drive, the cost will be higher.
+- **Read-ahead may be adding to this.** After all passes, the OS had cached 2.5 to 3.1 GiB more index data than with
+  format 2 on the three lookup-bound sets, but the process had mapped only 0.7 to 1.3 GiB more. Kernel read-ahead
+  is a possible cause. Testing `MADV_RANDOM` on the dictionary and block files is planned for when the OptiPlex arrives (§8.1).
+
+### 5.6 Memory limits, measured 2026-11-28
+
+How much memory full-en needs before searches slow down. Each run used a new process in its own cgroup, with a fixed
+`MemoryMax` and no swap, so cached index pages count toward the limit, as in Docker. The method is the same as §5.4.
+The script is `python/.tmp/lexical_baseline/run_caps.sh`, with results in `caps/`. Each limit was tested once, on the
+workstation's NVMe drive. The random and common sets use 200 queries. The very common set uses only 20, to keep the
+test short. All 19 runs finished with no out-of-memory kills, and their top 10s match the unlimited runs.
+
+| Limit | Random, warm k=10 p50 / p95 | Common, warm k=10 p50 / p95 | Very common (20), warm k=10 p50 / p95 |
+|---|---|---|---|
+| None | 0.02 / 0.1 ms | 0.80 / 4.6 ms | 700 / 1,161 ms |
+| 12 GiB | not run | not run | 691 / 1,151 ms |
+| 8 GiB | not run | not run | 708 / 1,173 ms |
+| **6 GiB** | **0.02 / 0.1 ms** | **0.79 / 4.7 ms** | **717 / 1,239 ms** |
+| 4 GiB | 0.02 / 0.2 ms | 9.81 / 26.4 ms | 683 / 1,136 ms |
+| 3 GiB | 15.4 / 30.6 ms | 37.1 / 63.2 ms | 996 / 1,539 ms |
+| 2 GiB | 27.1 / 57.3 ms | 32.5 / 54.9 ms | 1,094 / 1,758 ms |
+| 1 GiB | 27.3 / 87.3 ms | 58.7 / 107.3 ms | not run |
+
+- **6 GiB is the smallest tested limit with no clear slowdown in warm searches** on these sets. Cold searches are
+  a little slower (random p50 is 8.9 ms, compared with 6.3 ms). At 4 GiB, the common set slows down in the k=10
+  passes, but is back to normal in the k=100 passes that follow. At 3 GiB and below, every set is slower.
+- **Too little memory slowed searches but did not crash them.** The heap stayed under 0.2 GiB. The kernel drops
+  cached index pages and reads them again when needed.
+- **The sets need more cache than the pages they map.** Without a limit, the common set maps 2.1 GiB but leaves
+  8.9 GiB of index files cached; random maps 1.8 GiB and leaves 8.1 GiB. This also points to read-ahead, but does not
+  prove it. If `MADV_RANDOM` reduces it, a lower limit may be enough.
+- **What this does not cover:** the API server, searches running at the same time, the OptiPlex's drive, and a wider
+  mix of queries. The 20 very common queries map only 3.5 GiB, but all 200 map 17 GiB (§5.5). No limit on a 16 GB
+  machine can keep all of that in memory.
+
 ## 6. Trade-offs
 
-- **The first query after a start is slower.** Its dictionary and block pages come from disk. Later queries are
-  warm. On a SATA drive this costs more than on NVMe.
+- **The first query after a start is slower.** Its dictionary and block pages come from disk. Later queries get
+  faster as more pages are cached. On a SATA drive this costs more than on NVMe. Measured on NVMe: the cold p95
+  at k=10 on full-en is about 2 to 6 times higher than in format 2, except on the very common set (§5.5).
 - **Cold pages under pressure.** When other projects need memory, the kernel may drop dictionary pages, and the
   next lookup reads them again. That is the intended behavior: a slower query instead of an out-of-memory kill.
 - **Container memory accounting.** Mapped file pages count toward the container's `mem_limit`, but they are
@@ -587,7 +672,7 @@ What the numbers say:
   well below today's 10g.
 - **64-bit costs disk, not RAM.** It adds about 1.1 GiB of files compared with 32-bit fields, and doubles the
   bytes a query reads from the doc-id and address arrays. For the most common term, that is still about 42 MB.
-- **Every index must be rebuilt,** tokenizer included. The full-en tokenizer and build time is not on record.
+- **Every index must be rebuilt,** tokenizer included. full-en takes about 68 minutes on the workstation.
 - **Rollback needs the copy.** The new engine cannot read the old format. The copy in `posting/full-en-cached/`
   plus the previous commit is the way back.
 
@@ -670,11 +755,13 @@ changed, for the user to review and commit.
     checks that a new lookup lists the old raw ids in the same order, `rebuild/diff_postings.py` compares the old
     and new posting files and names the term and block of each difference, and `lexical_baseline/compare_top10.py`
     compares the top-10s that the baseline script saved, full-en included.
-  - **Waiting on the rebuild** (§3.7, run by the user): the format 3 numbers in §5.4, the README's memory
-    paragraph, `deployment.md`'s file list and memory figures, and `mem_limit` in `compose.yaml`, set from the
-    measurements as in the note below. `bmw_technical_report.md` describes the format 2 benchmark and is left to
-    its author.
-  - **msmarco rebuilt by the user (2026-11-27);** results in §3.7, step 2.
+  - **Done after the rebuild (2026-11-28):** the format 3 results (§5.5), the memory-limit tests (§5.6), and the
+    figures in the README and `deployment.md`. `bmw_technical_report.md` describes the format 2 benchmark and is left
+    to its author.
+  - **Deferred until the OptiPlex arrives (user's decision, 2026-11-28):** the `MADV_RANDOM` test and the per-machine
+    memory limit (§8.1), along with measuring and deploying there. `compose.yaml` stays at 12g: the live demo still
+    runs format 2, which needs 8.7 GiB to load.
+  - **msmarco, math-en and full-en rebuilt by the user (2026-11-27);** results in §3.7, steps 2 to 5, and in §5.5.
   - **Stale-file audit (2026-11-27),** after a question about leftover posting files. Fixed before full-en:
     - `build_index` removed none of an earlier index's files, so a rebuild with fewer posting files left the extra
       ones behind, unnoticed by the verifier and the searches, and an interrupted rebuild kept the old
@@ -717,12 +804,41 @@ means an out-of-memory kill. Today the heap (6.7 GiB, 8.7 GiB peak) leaves littl
 nearly all of the engine's memory is file-backed, so the cap becomes a real quota.
 - **Measure, don't guess.** Rerun the baseline bench (`python/.tmp/lexical_baseline/engine_profile.py`) and read
   the warm working set: `RssFile` and the cached bytes after the warm passes. On the OptiPlex, try a few limits,
-  for example 3, 4 and 6 GiB, and set it a little above the point where warm latency jumps.
+  for example 3, 4 and 6 GiB, and set it a little above the point where warm latency jumps. On the workstation, the
+  first slowdown was at 4 GiB, and 6 GiB had no clear effect on warm searches (§5.6).
 - **`memswap_limit` equal to `mem_limit`,** as now, so the heap never goes to swap.
 - **`mem_reservation`** of 1 to 2 GiB (cgroup v2's `memory.low`), so the kernel reclaims from Startorch last when
   other projects on the box need memory.
 
 ## 8. Open questions
+
+### 8.1 When the OptiPlex arrives
+
+Deferred on 2026-11-28, because the results depend on its drive and memory. Nothing has been changed for either
+item. Do them in this order, because the first may change the limit we need.
+
+1. **Test `MADV_RANDOM`.** It turns off read-ahead for a mapped file. It does not need a rebuild.
+   - **Why:** format 3's cold searches are usually slower (§5.5), and far more of the index is cached than mapped. For
+     example, the common set maps 2.1 GiB but leaves 8.9 GiB cached (§5.6). Read-ahead is a possible cause, not
+     confirmed.
+   - **How:** apply it only to the dictionary and block files at first, because posting files may benefit from
+     read-ahead. Run `engine_profile.py` and `run_caps.sh` with and without it, on the same machine. Compare cold
+     and warm latency, cached data, and the lowest memory limit that does not slow warm searches. Keep it only if it
+     helps overall.
+2. **Set the memory limit for each machine.** In `compose.yaml`, use these two lines so that each machine
+   can set `MEM_LIMIT` in its `.env`:
+
+   ```yaml
+   mem_limit: ${MEM_LIMIT:-12g}
+   memswap_limit: ${MEM_LIMIT:-12g}
+   ```
+
+   - **Keep 12g as the default** while any machine runs format 2, which peaks at 8.7 GiB while loading.
+   - **Start with `MEM_LIMIT=6g` on the OptiPlex.** It was the lowest limit tested on the workstation that had no
+     clear effect on warm searches (§5.6). Choose the final value on the OptiPlex, with the API running and up to 4
+     searches at once. Also consider `mem_reservation` (§7, "Note: setting the memory cap").
+
+### 8.2 Other questions
 
 - **Binary search or an on-disk hash** for term lookup. Decide by measuring cold lookups on the OptiPlex (§3.4).
 - **Inline single-block terms.** 98.5% of terms have one block. Storing that block inside the term record would
@@ -730,6 +846,4 @@ nearly all of the engine's memory is file-backed, so the cap becomes a real quot
 - **Drop terms that appear in only one document** (17.2M, 69.6% of terms). That would shrink the dictionary by
   more than two thirds, but it changes results for queries that use those terms, so the change is no longer
   lossless. Not part of this plan.
-- **`madvise` hints** (`MADV_RANDOM` for the dictionary and blocks). The default read-ahead may help or hurt.
-  Measure before setting them.
 - **The optional `build-index` command** (§3.7): add it when an index-only rebuild is first needed.

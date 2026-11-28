@@ -47,13 +47,13 @@ It currently supports:
 - block-level upper-bound metadata
 - variable-byte encoded posting lists
 
-Index construction and querying are both working in C++, with 198 GoogleTest cases passing. The whole index is built in a single pass over the token stream.
+Index construction and querying are both working in C++, with 261 GoogleTest cases passing. The whole index is built in a single pass over the token stream.
 
 The engine is connected to Python CLI, which simple APIs for build posting lists, fetching data, and executing queries.
 
 Lexical retrival engine is benchmarked in rank-safety, retrieval effectiveness, and query latency using both OpenAlex English subset and MS MARCO Passage Ranking datasets. On MS MARCO Passage Ranking it reaches MRR@10 0.1925 and Recall@1000 0.8778, slightly above Anserini BM25 at 0.1892 and 0.8573.
 
-On the full English corpus, the loaded engine holds 6.7 GiB in memory, and needs about 8.7 GiB while loading. Posting lists are memory-mapped on top of that. A 16 GB machine is therefore the practical minimum.
+The new index format memory-maps all the large index files instead of loading them. On the full English corpus, the index opens in about 20 ms, and the process uses about 0.1 GiB of heap after loading. The old format took about 14 s and 6.7 GiB, and peaked at 8.7 GiB. Results are identical on all 2,000 test queries. First searches are usually slower, because more of the index must be read from disk. In tests, warm searches showed no clear slowdown with a 6 GiB memory limit. That limit includes cached index data, but the tests did not include the API server or searches running at the same time. See [`docs/lexical_opt.md`](docs/lexical_opt.md).
 
 See [`docs/bmw_technical_report.md`](docs/bmw_technical_report.md).
 
@@ -61,7 +61,7 @@ See [`docs/bmw_technical_report.md`](docs/bmw_technical_report.md).
 
 The service is deployed. It runs on a single AWS EC2 instance at [`startorch.halzyonnn.dev`](https://startorch.halzyonnn.dev), on the full English corpus, with HTTPS.
 
-It is a demo only. The full corpus needs a machine with 16 GB of RAM, and running one all month would drain too much cash (about $95). So the instance is started only for demos, and stopped the rest of the time. The site does not answer while it is stopped. The whole setup costs about $30 a month this way.
+It is a demo only, and still uses the old index format. With that format, the full corpus needs a machine with 16 GB of RAM, and running one all month would drain too much cash (about $95). So the instance is started only for demos, and stopped the rest of the time. The site does not answer while it is stopped. The whole setup costs about $30 a month this way.
 
 It currently supports:
 
@@ -126,7 +126,7 @@ The future plan for this project is:
 1. Begin the graph representation and Global PageRank implementation.
 2. Figure out to aggregate rankings from each metrics.
 3. More research and reading for query-specific authority rankings.
-4. Reduce query-engine memory, so the full corpus fits on a smaller and cheaper machine.
+4. Deploy the new index format, and choose a memory limit for the smaller self-hosted machine.
 5. Keep the search page reachable while the instance is stopped.
 
 ## Progress
@@ -168,7 +168,7 @@ startorch/
 │   │   ├── lexical/                    ✅ SPIMI index + Block-Max WAND query engine
 │   │   └── graph/                      CSR/CSC, PageRank, PPR
 │   ├── python/bindings.cpp             ✅ pybind11 module (startorch_cpp)
-│   ├── tests/                          ✅ 255 GoogleTest cases
+│   ├── tests/                          ✅ 261 GoogleTest cases
 │   └── benchmarks/                     benchmark datasets and future harnesses
 │
 ├── frontend/                           ✅ search page: HTML, plain JavaScript, Pico.css
@@ -188,7 +188,7 @@ startorch/
 │
 ├── docs/
 │   ├── initialization.md               overall project plan
-│   ├── algorithm_design.md             retrieval/ranking design (deprecated)
+│   ├── algorithm_design.md             current design and future options
 │   ├── retrieval_engine.md             BM25 + Block-Max WAND implementation
 │   ├── lexical_opt.md                  memory-mapped index format 3: design, plan, rebuild steps
 │   ├── bmw_technical_report.md         Comprehensive BMW implementation technical report + benchmarks.
@@ -204,7 +204,7 @@ startorch/
 └── README.md
 ```
 
-A more detailed file-by-file description is available in [`docs/algorithm_design.md`](docs/algorithm_design.md).
+For the current design and the options under consideration, see [`docs/algorithm_design.md`](docs/algorithm_design.md).
 
 ## References
 

@@ -42,6 +42,10 @@ answers only while the instance runs.
 
 ### Measurements (full-en)
 
+**These describe the live demo, which still uses index format 2.** Format 3 is built but not deployed. On the
+workstation, it loads in 17–32 ms with about 0.1 GiB of heap. It needs 56 files (50.5 GiB), including `metadata.txt`.
+Cold searches are usually slower. See [`lexical_opt.md`](lexical_opt.md) §5.5 and §5.6.
+
 | Quantity | Value |
 |---|---|
 | Files needed to serve | 53 files, 52.0 GiB: posting files, the id lookup, block metadata, document lengths |
@@ -209,8 +213,10 @@ only through that service's `environment:` key.
   bind mount follows the file's inode, and editors often save a new file, so `caddy reload` reloads the old one.
 - **Keep `caddy_data`.** `docker compose down -v` deletes it, and Let's Encrypt allows 5 certificates per week for
   one name.
-- **Memory.** `mem_limit` must stay above the 8.7 GiB load peak, or the container dies during the load with no
-  traceback.
+- **Memory.** With format 2, `mem_limit` must stay above the 8.7 GiB load peak, or the container dies during the
+  load with no traceback. **Keep it at 12g until format 3 is deployed.** Format 3 has no such peak: when memory is
+  tight, searches slow down instead. On the workstation, 6 GiB had no clear effect on warm searches, but this did not
+  include the API or parallel searches ([`lexical_opt.md`](lexical_opt.md) §5.6).
 
 ## Step 8. Deploy to EC2
 
@@ -457,8 +463,10 @@ until it is released. The bucket and the DNS record stay until you remove them.
 - **Deleted works.** Ids deleted from OpenAlex since the June 2026 snapshot show as muted cards. The next
   snapshot's `works/deleted_ids.csv` could filter them without a re-fetch.
 - **OpenAlex dependency.** Titles need OpenAlex to be up. Without it, cards show ids only.
-- **Memory.** full-en needs a 16 GiB machine. Options to shrink it: load only a term dictionary and read each
-  query term's blocks on demand, or store document lengths more compactly.
+- **Deploy format 3.** It cuts the heap from 6.7 GiB to about 0.1 GiB, but a running server still needs memory for
+  cached index pages. Deploy the new code and index together, because neither version can read the other's files.
+  Upload the index to a new build-date folder in S3, after the old files are deleted (`lexical_opt.md` §3.7, step 6)
+  or with them excluded. Then choose `mem_limit`. Until this is done, full-en needs a 16 GiB machine.
 - **Downtime on restart.** Every deploy or index refresh costs about a minute while the index reloads.
 - **Single point of failure.** One process on one instance.
 - **Ways to stretch the budget, if 160 hours is not enough.**
