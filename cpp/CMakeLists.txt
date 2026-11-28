@@ -55,10 +55,12 @@ set(STARTORCH_SOURCES
     src/lexical/bm25.cpp
     src/lexical/token_stream.cpp
     src/lexical/construct_inverted_blocks.cpp
-    src/lexical/construct_doc_len_list.cpp
     src/lexical/merge_inverted_blocks.cpp
     src/lexical/build_params.cpp
     src/lexical/build_index.cpp
+    src/lexical/index_writer.cpp
+    src/lexical/index_reader.cpp
+    src/lexical/index_verifier.cpp
     src/lexical/query_engine.cpp
 )
 
@@ -101,14 +103,23 @@ target_link_libraries(token_stream_tests PRIVATE startorch_core GTest::gtest_mai
 add_executable(construct_inverted_blocks_tests tests/lexical/construct_inverted_blocks_tests.cpp)
 target_link_libraries(construct_inverted_blocks_tests PRIVATE startorch_core GTest::gtest_main)
 
-add_executable(construct_doc_len_list_tests tests/lexical/construct_doc_len_list_tests.cpp)
-target_link_libraries(construct_doc_len_list_tests PRIVATE startorch_core GTest::gtest_main)
+add_executable(doc_len_counter_tests tests/lexical/doc_len_counter_tests.cpp)
+target_link_libraries(doc_len_counter_tests PRIVATE startorch_core GTest::gtest_main)
 
 add_executable(merge_inverted_blocks_tests tests/lexical/merge_inverted_blocks_tests.cpp)
 target_link_libraries(merge_inverted_blocks_tests PRIVATE startorch_core GTest::gtest_main)
 
 add_executable(query_engine_tests tests/lexical/query_engine_tests.cpp)
 target_link_libraries(query_engine_tests PRIVATE startorch_core GTest::gtest_main)
+
+add_executable(index_writer_tests tests/lexical/index_writer_tests.cpp)
+target_link_libraries(index_writer_tests PRIVATE startorch_core GTest::gtest_main)
+
+add_executable(index_reader_tests tests/lexical/index_reader_tests.cpp)
+target_link_libraries(index_reader_tests PRIVATE startorch_core GTest::gtest_main)
+
+add_executable(index_verifier_tests tests/lexical/index_verifier_tests.cpp)
+target_link_libraries(index_verifier_tests PRIVATE startorch_core GTest::gtest_main)
 
 pybind11_add_module(startorch_cpp python/bindings.cpp)
 target_link_libraries(startorch_cpp PRIVATE startorch_core)
@@ -123,6 +134,9 @@ gtest_discover_tests(posting_list_tests)
 gtest_discover_tests(bm25_tests)
 gtest_discover_tests(token_stream_tests)
 gtest_discover_tests(construct_inverted_blocks_tests)
-gtest_discover_tests(construct_doc_len_list_tests)
+gtest_discover_tests(doc_len_counter_tests)
 gtest_discover_tests(merge_inverted_blocks_tests)
 gtest_discover_tests(query_engine_tests)
+gtest_discover_tests(index_writer_tests)
+gtest_discover_tests(index_reader_tests)
+gtest_discover_tests(index_verifier_tests)

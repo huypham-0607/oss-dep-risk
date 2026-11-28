@@ -15,8 +15,8 @@ float bm25_saturation(
 }
 
 float bm25_idf(
-    const unsigned long long N,
-    const unsigned long long df_t
+    const count_t N,
+    const count_t df_t
 ) {
     // Double precision: N reaches hundreds of millions, past what a float
     // represents exactly. Converting before subtracting also avoids
@@ -27,8 +27,8 @@ float bm25_idf(
 }
 
 float calc_BM25(
-    const unsigned long long N,
-    const unsigned long long df_t,
+    const count_t N,
+    const count_t df_t,
     const float tf,
     const float doc_len,
     const float avgdl,

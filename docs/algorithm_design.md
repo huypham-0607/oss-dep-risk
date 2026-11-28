@@ -1,273 +1,312 @@
-# Algorithm Design for Startorch
+# Algorithm Design
 
-<!-- Funny how this became a text-retrieval project from an authority ranking project -->
+*Last updated: 2026-11-28*
 
-## 1. Abstract
+How Startorch finds and ranks papers. Section 2 covers the current design, including the parts we plan to build
+next. Section 3 covers ideas we are considering, and the problem each one addresses.
 
-Key principals for a Search Engine
-- Relevance - Search result must be highly related to the given query. Achievable through keyword matching/semantic relevance.
-- Authority - Search result must be highly credible/high quality sources. Achievable through various graph-based ranking algorithm (PR, HITS, SALSA).
+## 1. Overview
 
-## 2) Preliminary Design
+Startorch searches scholarly works from [OpenAlex](https://openalex.org/). The full corpus has 510M works. The main
+search index, **full-en**, covers the 346M in English. A good result needs two things:
 
-A document score relative to a given query is a combination of multiple (normalized) scoring factors.
+- **Relevance:** the paper matches the query.
+- **Authority:** the paper is important, based on how other papers cite it.
 
-### 2.1) Base scoring formmulation
+Today, ranking uses relevance only. Authority from the citation graph is next.
 
-$S(d,q) = R(d,q)(w_{R} + w_{GA}GA(d)) + w_{LA}LA(d,q)$
+| Part | Status |
+|---|---|
+| Text processing, BM25, index and Block-Max WAND | Built. full-en, math-en and MS MARCO use the new index format |
+| Global PageRank | Next. The basic algorithm is chosen; the details are open (3.8) |
+| Combining relevance and authority | Planned |
+| Everything in Section 3 | Under consideration |
 
-- $d$ - Document being assessed/scored
-- $q$ - User query
-- $w_{x}$ - Specified weight for criteria $x$
+## 2. Current design
 
-Criteriation terms will be scaled and normalized accordingly. (Needed more research on how to effectively combine these metrics)
+### 2.1 Pipeline
 
-### 2.2) Relevance (R(d,q))
+```text
+Offline   works ──► tokenize ──► build index ───────┐
+          citations ──► graph ──► PageRank*  ─────┐ │
+                                                  ▼ ▼
+Online    query ──► tokenize ──► Block-Max WAND ──► add authority* ──► results
 
-Compute relevance of a specific document relative to given query.
+* not built yet
+```
 
-<!--
-    Resolution before stage 2:
-    - Explicitly mention how these 4 candidates combine for final criteria score.
--->
+A workstation (20 cores, 30 GB of RAM) does the heavy offline work. The planned server is a small shared machine
+with 16 GB of RAM and a 256 GB SSD. Its limits shape the design: we precompute what we can, and memory-map large
+files instead of loading them.
 
-Potential candidates to quantify relevance:
-- BM25 score (Title, topics & keywords - Abstract with low weight)
-- embedding similarity/semantic relevance **(dropped for now — see §5.3)**
-- Exact matches (Would weight higher for Title/keywords than abstract)
-- Query-term coverage percentage
+### 2.2 Documents and tokens
 
-About abstract:
-- Due to the very high percentages of NULL abstracts, abstract would only contributes a small portion to total weight for applicable metrics.
-- Documents with NULL abstract would have their score normalized to compensate for missing abstract weight. (This, of course, must be further experiment and research depending on nature of specified metrics).
+A document's text is its title, topics (with their subfields, fields and domains) and keywords. We lowercase it,
+remove stopwords, split it into words and numbers, and stem them. Queries get the same treatment. Every word counts
+the same, whether it comes from the title or a topic. Authors, affiliations, venues and abstracts are not indexed.
+48% of works have no abstract.
 
-### 2.3) Local authority (LA(d,q))
+OpenAlex ids are too spread out to use as array positions. We sort the ids in each index, and a document's position
+in that list becomes its **search id**. Per-document data, such as lengths, can then be stored in plain arrays.
 
-Compute authority for a query-subsetted document graph.
+### 2.3 BM25 relevance
 
-Potential candidates to quantify local authority.
-- Approximate top-k PPR / local push using seeds from High-recall candidate retrieval 
-- Per-topic PPR score + topic semantic relevance to query. 
-- Potentially some other metrics related to candidates after HRCR (?)
+[BM25](retrieval_engine.md) scores a document `D` for a query by adding up a score for each query term `t`:
 
-### 2.4) Global authority (GA(d))
+$$R(D, Q) = \sum_{t \in Q} \ln\left(1 + \frac{N - n_t + 0.5}{n_t + 0.5}\right) \cdot
+\frac{f_t\,(k_1 + 1)}{f_t + k_1\left(1 - b + b\,\frac{|D|}{avgdl}\right)}$$
 
-Compute authority for a the global subgraph.
+`N` is the number of documents, `n_t` is how many contain the term, and `f_t` is how often it appears in `D`. Rare
+terms count more, repeated terms add less each time, and documents longer than average are penalized. A document
+only needs to match one query term. OpenAlex uses `k1 = 1.2` and `b = 0.75`. MS MARCO uses `0.82` and `0.68`, the
+settings used by Anserini, a well-known search toolkit.
 
-Obviously, Global PageRank will be the main engine behind this metric.
+### 2.4 Index
 
-Other potential candidates
-- HITS/SALSA (limited research currently)
+The build uses **SPIMI** (single-pass in-memory indexing). It writes sorted partial indexes within a memory limit,
+then merges them one term at a time. Each term's list of documents (its *postings*) is split into blocks of 128. The
+index stores the highest BM25 score any document can get for each term and each block. These maximums depend on `k1`
+and `b`, so changing either one requires a rebuild.
 
-Notes:
-- As per the formula referenced in section 2.1, $GA(d)$ is scaled with $R(d,q)$. This is to ensure that generally credible but unrelated papers will not flood top results.
-- Due to the near-DAG feature of citation graphs, we need a way to limit the effect of paper age for our PageRank. We can read [this paper about CiteRank](https://arxiv.org/abs/physics/0612122) for information and potential fix.
+| Files | Contents |
+|---|---|
+| Term dictionary | Sorted terms, found by binary search |
+| Block data | The first document, location and maximum score of each block, in three separate arrays |
+| Document lengths | One 16-bit length for each search id |
+| Postings | Compressed gaps between document ids, plus term counts |
+| Metadata | Build settings and file sizes, written last to mark a finished build |
 
-**Graph storage (CSR/CSC)**: PageRank's power iteration is repeated sparse matrix-vector multiplication, so
-storage format directly determines which access pattern is fast. PageRank's natural update — $rank(v) = \sum$
-over in-neighbors $u$ of $rank(u)/outdegree(u)$ — is a *gather from in-neighbors* operation, which wants
-column-wise access (CSC), or equivalently CSR built over the graph's transpose. A scatter/push-style
-implementation (distribute rank along out-edges instead) wants CSR of the graph as-is. Decide which
-formulation is being implemented before deciding whether one representation suffices or both are needed —
-not yet decided.
+All files except the metadata are [memory-mapped](lexical_opt.md): the OS loads pages as searches need them, and can
+drop them when memory is low. full-en has 44.4 GiB of postings and 3.5 GiB of other index data. Including its id lookup,
+it opens in 17–32 ms and the whole process uses about 0.1 GiB of heap. The old format took 14–15 s and 6.65 GiB. The
+main cost is slower first searches, because more data has to be read from disk
+([measurements](lexical_opt.md)). The `verify-index` command checks a finished index and its id lookup file.
 
-Resources (CSR/CSC structure often under-explained as "just a list of nonzero index-value pairs," which is
-actually COO format — the real CSR/CSC insight is the `row_ptr`/`col_ptr` array giving O(1) indexed row/column
-access, not linear scan):
-- [Scientific Python Lectures: CSR](https://lectures.scientific-python.org/advanced/scipy_sparse/csr_array.html) /
-  [CSC](https://lectures.scientific-python.org/advanced/scipy_sparse/csc_array.html) — clearest explanation of
-  the actual 3-array structure.
-- [scipy `csr_array`/`csc_array` docs](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.csr_array.html) —
-  good for hands-on verification in Python before implementing from scratch in C++.
-- [GraphBLAS](https://graphblas.org/) / [SuiteSparse:GraphBLAS paper](https://people.engr.tamu.edu/davis/GraphBLAS_files/toms_graphblas.pdf) —
-  the "graph algorithm = sparse linear algebra over a semiring" framing; PageRank is a canonical example.
-- [nicholasRenninger/PageRank_Algorithm-CSR](https://github.com/nicholasRenninger/PageRank_Algorithm-CSR) — a
-  hand-built C++ PageRank implementation over a hand-built CSR structure, not library-wrapped — closer to what
-  this project is actually building than a scipy-based example.
+### 2.5 Block-Max WAND
 
-**Note**: the same "sparse raw IDs are unusable as array indices" problem already got solved on the BMW side —
-`tokenizer.py` ranks every document into a dense `[0,N)` `mapped_id` up front (`doc_id_lookup.bin`), and all
-retrieval-side structures (posting lists, `doc_len_list.bin`, BMW block metadata) index by it. Whether the
-graph's node IDs reuse that same mapped_id space or need their own numbering is still open — worth deciding by
-reusing rather than re-solving, since it's the identical underlying question.
+Block-Max WAND (BMW) finds the top *k* documents without scoring every match. It moves through the query terms'
+postings together, in document order, and tracks the score needed to enter the top *k* (the *threshold*). At each
+step:
 
-### 2.5) Additional/Experimental criterias (subject to change)
-- F(d,q): Freshness score for a document/query pair, Higher score for more recent paper, and higher/lower score if query explicitly mention a timestamp.
-- Q(d): Intrinsic Quality for a research paper. Hard to quantify this.
+1. It adds up the terms' maximum scores to find the next document that could beat the threshold (the *pivot*).
+2. It checks the tighter maximums of the blocks containing that document. If they cannot beat the threshold, it
+   skips ahead without reading the postings.
+3. Otherwise, it calculates the document's real score. As better results are found, the threshold rises and BMW can
+   skip more.
 
-## 3. Pipeline
+BMW is designed to be **exact**: it should return the same results as scoring every match, apart from near-ties
+affected by floating-point rounding. On 200 MS MARCO queries, every top-10 set matched a full search, and 14 differed
+only in order. This is not yet confirmed on full-en. Queries made of very common words are the slowest, because they
+leave little to skip. On full-en, they take 0.53 s at the median and up to 2.6 s once the data is in memory.
 
-### Stage 1: High-recall candidate retrieval
+### 2.6 Global PageRank (next)
 
-Retrieve 500-2000 potential candidates using
-- Lexical retrieval — a custom Block-Max WAND engine, not DuckDB's FTS extension (tried first, abandoned for
-  being too slow at full corpus scale). Index construction and query-time traversal are both built and tested
-  (134 C++ tests). Not yet callable from outside C++ — hooking it up to Python is the current next step. See
-  `docs/retrieval_engine.md`.
-    - BM25 over title/topic/keywords
-    - Title/topic/keyword matches > Abstract matches
-    - Compute exact entity matches
-- Semantic retrieval — **dropped for now, see §5.3.** Design sketch below kept for reference if revisited later.
-    - Embed query and document metadata
-    - Retrieve based on similarity (Further research needed)
-- Near neighbor extension (?)
-    - Also retrieve close neighbor of potential candidates
-    - **More load-bearing now that semantic retrieval is deferred** — this is the only mechanism left in Stage 1
-      that can surface relevant papers not sharing vocabulary with the query. Worth promoting from "(?)" to a
-      decided part of the design once PPR exists to drive it (seed from BM25 hits, walk the full graph via
-      approximate top-k PPR — not PageRank restricted to the induced subgraph of just the candidates).
+PageRank gives a paper a higher score when important papers cite it. In the random-surfer model, at each step the
+surfer follows a random reference with probability `d`. Otherwise, the surfer *teleports* to a paper chosen from a
+distribution `v`. At least 76% of works have no references in the corpus (*dangling nodes*), so the surfer cannot
+follow a reference from them. We total their scores (`δ`) and redistribute them using `v`. We repeat this update
+until the scores stop changing meaningfully:
 
-Scoring system - Subject to more research
+$$x'(p) = d \sum_{q \text{ cites } p} \frac{x(q)}{out(q)} + \big(d\,\delta + 1 - d\big)\,v(p)$$
 
-### Stage 2: Rerank subsetted candidates
+Each update takes `O(n + m)` time, so the total is `O(iterations × (n + m))`, for 510M papers (`n`) and about 2.95B
+citations (`m`). `out(q)` counts only references in the corpus; the 4.34% that point outside it are dropped. A flag
+for each dangling paper is enough to calculate `δ`. Because `δ` uses the same `v` as teleportation, it only scales
+the final scores and **does not change the ranking**. `v` does affect the ranking, so it is an important choice (3.8).
 
-Uses scoring system mentioned in section 2.
+With 32-bit paper ids, storing the citations in one direction takes about 16 GB: 11.8 GB of edges and 4.1 GB of
+offsets. We plan to group them by cited paper, a layout called CSC. Each thread can then update its own papers
+without locks or atomic operations. We will use `double` while calculating. The estimated memory use is 26 GB with
+the whole graph in RAM, or 14 GB if the edges are memory-mapped and read in order. The server only needs the final
+full-en scores: about 1.4 GB as 32-bit floats.
 
-## 4. Validation
+### 2.7 Combining relevance and authority (planned)
 
-### Building dataset
+$$S(D,Q) = R(D,Q)\,\big(w_R + w_{GA}\,GA(D)\big) + w_{LA}\,LA(D,Q)$$
 
-Usually for text retrieval, we validate results using a set of predetermined queries + expected document chunk (ie. Golden dataset)
+`R` is relevance (BM25 today), and `GA` is global authority (PageRank). `LA` is authority for this query (3.7), and
+each `w` is a weight. Multiplying `GA` by `R` helps keep famous but unrelated papers out of the results. We still
+need to choose the weights, how to scale each score, and how to calculate `LA`.
 
-Two potential sources:
-- Manual dataset: Handpicked query/result pairs, precompiled data, etc.
-- Synthetic generation: Leverage multiple LLM models to generate query/result pairs & cross-validate returned dataset (or potentially treating them as "votes").
+We also need to decide where to apply `GA`. Reranking BMW's results is simpler. Using it inside BMW can also change
+which papers are found (3.4).
 
-### Quantify accuracy
+### 2.8 Evaluation
 
-Generally, a good score can quantify these attributes:
-- No of matches in actual document chunk and expected document chunk.
-- Relevance of top result in actual document chunk.
-- How far down are top results from expected document chunk in actual document chunk.
-
-Potential metrics:
-
-- Recall@K
-- nDCG@10
-- MRR
-
-Baseline Models:
-
-- Pure BM25
-- VSM
-
-## 5) MVP scope cut:
-
-### 5.1) Query adaptivity
-
-- MVP version only support one fixed weight formula for all queries (ie. foundational vs advanced vs influential are all treated the same). This is intentional to reduce project complexity.
-- Non-free-text query are not supported for now.
-
-### 5.2) Explainable output
-
-- ie. A set of strings explaining why a particular document is ranked high.
-- Not the current main scope for now, but worth keeping in mind.
-
-### 5.3) Semantic retrieval — fully dropped for now (2026-08-02)
-- Would be too ambitous computationally.
-- Perhaps would revisit in the future (after ~3 months at least)
-
-#### Feasibility check (2026-09-18) — still dropped
-
-Re-checked on request. The decision stands. The numbers below are here so the revisit doesn't have to redo them.
-
-**Hardware.**
-- Intel Core Ultra 7 255HX (20 cores), 31 GB RAM.
-- RTX 5060 Laptop GPU with 8 GB of video memory.
-- 379 GB free on `/data`, 433 GB free on `/home`.
-- No ML libraries installed yet (torch, sentence-transformers, faiss).
-
-**Full-en at scale** (345,897,793 documents). Estimates, not measured; the first step of any revisit is timing encoding on about 100k documents.
-
-| | 384 dimensions | 768 dimensions |
+| MS MARCO passages | Startorch | Anserini BM25 |
 |---|---|---|
-| int8 vectors | 133 GB | 266 GB |
-| fp16 vectors | 266 GB | 531 GB |
-| 1-bit codes | 17 GB | 33 GB |
-| GPU encoding, title + keywords | roughly 6-20 h (small model) | roughly 1-3 days (base model) |
+| **MRR@10:** how high the first relevant result ranks in the top 10 | 0.1925 | 0.1892 |
+| **Recall@1000:** how many relevant passages are in the top 1,000 | 0.8778 | 0.8573 |
 
-- **An in-memory HNSW index does not fit.** Its layer-0 links alone take about 44 GB at M=16, before any vectors.
-- **Indexes that do fit in 31 GB** keep compressed codes in RAM and full vectors on SSD:
-  - IVF-PQ at 32-64 bytes per vector, about 11-22 GB;
-  - 1-bit codes scanned brute force, then rescored from int8 vectors on SSD;
-  - a DiskANN-style graph on SSD.
+These results show that our BM25 is on par with Anserini's. The missing 12% is not unusual for BM25. But MS MARCO
+passages have no paper fields or citations, so these results cannot tell us how well we search scholarly works. For
+that, we need our own test set (3.2).
 
-  All three compete for RAM with the query engine's own index load, about 8 GB on full-en.
-- **Data caveat.** Documents have only a title, topic labels, and keywords; abstracts are excluded (47.72% null). The topic labels are shared across huge numbers of documents and would dominate the embeddings, so embed title plus keywords.
+## 3. Under consideration
 
-**Three tiers, cheapest first.**
+None of these options is decided. Sizes are estimates unless stated otherwise.
 
-1. **Cross-encoder rerank of BMW's top 100 at query time.**
-   - No corpus encoding and no new storage.
-   - Roughly tens of milliseconds per query on the GPU.
-   - Only reorders documents BMW already found.
-2. **Rerank using precomputed document embeddings.**
-   - One full-corpus encoding and about 133 GB of int8 vectors.
-   - Per query, only BMW's candidates are looked up by `mapped_id` and scored, which is almost free.
-   - Same limit as tier 1.
-3. **Dense first-stage retrieval, fused with BMW** (for example, reciprocal rank fusion).
-   - The only tier that finds relevant papers sharing no vocabulary with the query.
-   - Needs one of the compressed indexes above at full-en scale.
+### 3.1 Find out why papers are missed
 
-**When revisited, start with tier 3 plus fusion on MS MARCO.**
-- Its 8,841,823 passages come to about 7 GB of 384-dimension fp16 vectors, so an in-memory HNSW index fits.
-- The existing MS MARCO pipeline already produces run files, and MRR@10 and Recall@1000 compare directly with BMW and Anserini.
-- Scale to full-en only if it clearly beats BMW.
-- An ANN index (HNSW or IVF-PQ) in C++ is the natural hands-on part, like BMW was. The embedding model would come from a library.
+**Problem:** relevant papers can be missing from the top results. For example, "attention google" does not return
+the expected paper. Affiliations such as "Google" are not indexed, and "attention" matches many papers. These may
+explain the miss, but we have not confirmed it. There are three possible causes, and each needs a different fix:
 
+| Cause | Options |
+|---|---|
+| **Missing information:** the clue is not in the indexed text | Add more fields (3.3) |
+| **Low rank:** the paper matches, but falls below the cutoff | Use field weights (3.3), or a quality prior during retrieval (3.4) |
+| **Different words:** "heart attack" and "myocardial infarction" | Use expansion or semantic search (3.5, 3.6) |
 
-# 6. Project tree
+**Next step:** measure how common each cause is before choosing a fix. On MS MARCO, separate missed passages that
+share no terms with the query from those that match but rank below 1,000. On full-en, choose 20–50 queries with known
+target papers. For each target, check its indexed text, matching terms and rank in a full BM25 search.
 
-Items marked ✅ exist and work (tested); ⏳ exist but incomplete/stub only; unmarked = not started yet.
+### 3.2 An OpenAlex test set
 
-```
-cpp/
-├── CMakeLists.txt                      ✅ C++20, compile_commands.json, Release build, ctest wired up
-├── include/startorch/
-│   ├── utils/
-│   │   ├── logger.h                    ✅
-│   │   ├── vbe.h                       ✅ variable-byte encoding
-│   │   └── file_io.h                   ✅ SafeFile + SafeFileMmap (RAII file/mmap wrappers), glob_files
-│   ├── lexical/
-│   │   ├── posting_list.h              ✅ PostingItem, PostingList
-│   │   ├── bm25.h                      ✅ calc_BM25, bm25_saturation
-│   │   ├── token_stream.h              ✅ read_token (tokenizer wire format)
-│   │   ├── construct_inverted_blocks.h ✅ SPIMI partial-block construction
-│   │   ├── construct_doc_len_list.h    ✅ document-length table construction
-│   │   ├── merge_inverted_blocks.h     ✅ BlockMeta/TermMeta, k-way merge, BMW block metadata + metadata file
-│   │   └── query_engine.h              ✅ PostingPointer, WAND/BMW query loop
-│   └── graph/                          # CSR/CSC structures, PageRank, PPR headers — not started
-├── src/
-│   ├── utils/                          ✅ mirrors headers above
-│   ├── lexical/                        ✅ mirrors headers above, including query_engine.cpp
-│   └── graph/                          # not started
-├── python/bindings.cpp                 ✅ pybind11 module: build_index, QueryEngine, file_names
-├── tests/
-│   ├── utils/                          ✅ vbe_tests, file_io_tests
-│   ├── lexical/                        ✅ one GoogleTest binary per source file above — 196 tests total
-│   └── graph/
-└── benchmarks/                         # ties to the BEIR/SNAP/OGB datasets already compiled — not started
-```
+**Problem:** we cannot tell whether a change improves scholarly search. We could create two kinds of test from our
+own data, and add some handwritten queries such as "attention google":
 
-The Python side is being refactored alongside this (see `README.md` for the current roadmap):
+- **Known paper:** search for a shortened title, and check whether its paper is found.
+- **Citations:** search for a paper's title, and check whether the papers it cites are found. SciDocs, a scientific
+  search benchmark, also uses citations to judge relevance.
 
-```
-python/src/startorch/
-├── cli.py                              ✅ single startorch command: ingest, gen-works-subset,
-│                                            build-posting, query
-├── ingest/
-│   ├── fetch_data.py                   ✅ EntityIngestor (base class) + WorksIngestor (the Works entity)
-│   └── works_subset.py                 ✅ WorksSubsetter — filters the full corpus into a smaller test set
-├── lexical/
-│   ├── tokenizer.py                    ✅ tokenization + doc_id remapping, any corpus via a source query
-│   ├── build_posting.py                ✅ PostingBuilder — tokenize, then startorch_cpp.build_index
-│   ├── doc_id_lookup.py                ✅ DocIdLookup — mapped_id <-> raw OpenAlex id
-│   └── search.py                       ✅ Searcher — one loaded index, many queries
-└── utils/
-    ├── paths.py                        ✅ profile(name) over project-config.toml
-    ├── logger.py                       ✅ get_logger
-    ├── duckdb.py                       ✅ fetch_one
-    └── misc.py                         ✅ PROJECT_ROOT, get_current_time
+Citations are useful but incomplete evidence. A paper does not cite everything relevant, and not every paper it cites
+is a good search result. Citations can also **leak the answers**: PageRank must not use the same citations we are
+testing. For each test, we must leave those citations out of the graph, for example by splitting the data by date.
 
-project-config.toml                     ✅ paths + subset filter profiles, at the repo root
-```
+### 3.3 More fields and field weights
+
+**Problem:** missing information and low rank. Adding authors, affiliations, venues and available abstracts would
+give searches more to match. Affiliations could directly help queries such as "attention google". The costs are a
+larger index and a full rebuild. First, we need to check which fields our extracted data includes.
+
+Today, a title match counts the same as a topic match. **BM25F** can give titles more weight, but needs separate
+term counts and lengths for each field, so the index format would have to change. Repeating title words in the text
+is a quick way to test the idea, but it also changes document lengths, so it is not equivalent to BM25F. This cannot
+be tested on MS MARCO because its passages have no titles.
+
+### 3.4 A quality prior during retrieval
+
+**Problem:** low rank, and low-value results. Many are *xpac* records: a large set, mostly datasets, that OpenAlex
+added in late 2025. About 42% of full-en's ids are in the two ranges where a small sample found most of these
+records, although those ranges also include other works. A *quality prior* is a score that does not depend on the
+query, such as PageRank.
+
+**Reranking** BMW's top results with this score is simple, but cannot recover a paper that BMW did not return.
+Retrieving more results before reranking helps, but takes longer.
+
+**Using the prior inside BMW** can change which papers are found. To keep the search exact, BMW must include the
+prior in its maximum scores. For 2.7's formula without `LA`, and with non-negative weights, it can multiply each BM25
+maximum by `w_R + w_GA × max GA` for the documents being checked. That needs a stored maximum `GA` for ranges of
+search ids. One very high score in a range makes its maximum less useful, so BMW may skip less.
+
+### 3.5 Expansion and learned sparse retrieval
+
+**Problem:** different words. Expansion adds related words to the query or the documents. **RM3** adds terms from
+the first results to the query. It needs no trained model, but poor first results can lead it off topic. **Document
+expansion** (such as docT5query) uses a model to predict queries for each document, then indexes their words. Its
+published Recall@1000 on MS MARCO is about 0.95, but we would need to run the model on all 346M documents.
+
+**Learned sparse retrieval** (such as SPLADE) uses a model to give each document a set of weighted terms. These can
+include words that are not in its text. For example, a paper about heart attacks might also get a weight for
+"infarction". The result still fits an inverted index. If only documents are expanded, the server does not need to
+run a large model. Strong published models find about 96–98% of relevant MS MARCO passages in the top 1,000. They
+start from large pretrained models and train on MS MARCO, so we should not expect the same gain on OpenAlex.
+
+This would be more than a small change to our index. It needs a new tokenizer, learned weights and new maximum
+scores, and BMW may skip less. Size is another problem: at an assumed 100 terms per document, full-en would need at
+least 173 GB of postings in today's format, compared with 48 GB (44.4 GiB) now. Smaller weights or fewer terms would reduce
+this. Block-Max Pruning and Seismic are faster search methods designed for learned sparse indexes.
+
+### 3.6 Dense and hybrid search
+
+**Problem:** different words. **Dense search** uses a model to turn each query and document into a vector, and finds
+the documents with the closest vectors. **Hybrid search** combines these results with BMW's. BMW is better at exact
+names, acronyms and rare terms, while dense search is better at differently worded text. Reciprocal rank fusion (RRF)
+can combine the lists by adding `1 / (60 + rank)` for each list that contains a document. It uses ranks, so the two
+types of score do not need to be comparable.
+
+**Dense reranking is not hybrid search.** It reorders BMW's results but adds no papers, so it cannot improve
+Recall@1000 over the same 1,000 results. It can still improve their order, and is easier to run: the server only
+reads vectors for those results. At 256 one-byte values per document, full-en's vectors take about 88.5 GB on disk.
+Searching all of them is harder. Even compressed to 16–32 bytes each, they need 5.5–11 GB of RAM, too much for the
+shared server. DiskANN reduces RAM use by keeping most data on an SSD, but still needs compressed vectors in RAM and
+is a large project. Searching a smaller set of papers is another option.
+
+Both learned sparse and dense search need a model to process every document. The server also needs to turn each
+query into a vector for dense search. Our text is short, and topic labels shared by many papers could dominate the
+vectors, so we should also test titles and keywords alone. We can adapt our CS 336 model, but a small model trained
+from scratch will probably be weaker than a pretrained one. First, we should time 100,000 documents, then compare
+learned sparse and hybrid search on MS MARCO before processing full-en.
+
+### 3.7 Query-specific graph ranking
+
+**Problem:** global PageRank gives each paper the same score for every query.
+
+| Option | How it works | On the planned server |
+|---|---|---|
+| **Topic-sensitive PageRank** | Precompute scores for 26 research fields, then mix them to suit each query | Good fit. One byte per score takes about 9 GB on disk, and a search reads only its results' scores |
+| **HITS / SALSA** | Build a small graph from the top results and their citation neighbors, then find hubs (papers that cite good sources) and authorities (papers they cite) | Needs the graph in both directions: about 32 GB on disk, with many random reads. HITS can drift toward a closely linked but off-topic group; SALSA is often less prone to this |
+| **Personalized PageRank** | Start a random walk from the top results | Probably too slow. Local push avoids scanning the full graph, but still needs many random reads |
+
+**Topic-sensitive PageRank** fits best because it does not read the graph during a search. Each field has its own
+`v`, which favors papers in that field. If every field uses the same graph and `d`, mixing the scores gives the same
+result as running PageRank with the mixed `v`. Storing scores in one byte makes this approximate. We still need a way
+to choose the fields for each query, such as using the topics of BMW's top results.
+
+**Citation expansion** could also help find missed papers. It adds papers that cite, or are cited by, the top
+results, so it can find papers that share no words with the query. It needs good starting results, a limit for
+highly cited papers, and a way to score the added papers.
+
+### 3.8 PageRank choices
+
+**Problem:** PageRank favors older papers, because citations usually point to earlier work. A uniform `v` also gives
+a dataset record the same base score as a research paper. We could choose a `v` that favors research papers, or
+recent papers as [CiteRank](https://arxiv.org/abs/physics/0612122) does. To favor research papers, we need a reliable
+way to identify them; our data does not label xpac records. We would compare each option with a uniform `v` using
+the test set in 3.2.
+
+The **damping factor** `d` also affects both the scores and the running time. The error shrinks by about a factor of
+`d` at each iteration. Reaching an error of about `1e-8` takes about 114 iterations at the usual `d = 0.85`, or 27 at
+`d = 0.5`. A value of 0.5 has been suggested for citation graphs, because researchers usually follow short chains of
+citations.
+
+We suggest calculating scores on the **full graph**, so citations from non-English papers count, then exporting
+them only for full-en. Using only full-en would take less memory but ignore those citations.
+
+### 3.9 Graph size and speed
+
+**Problem:** disk space and random reads, mainly when using the graph during a search (3.7). PageRank does not need
+compression because it can read the citations in order. Options are WebGraph, Zuckerli, Ligra+, or our existing
+variable-byte encoding of the gaps between sorted ids. Compression works better when the ids of papers cited together
+are close, so results depend on how we number the papers. We need to measure this on our own graph.
+
+**Paper numbering** involves a trade-off. If full-en papers come first and keep their search ids, we do not need a
+1.4 GB id mapping. The other 164M papers come after them. Reordering papers, for example by field and year, could
+improve compression and memory access, but the ids would no longer match. We suggest starting with the simple
+numbering, and reordering only if tests show a clear benefit.
+
+**A faster PageRank** may also be possible. Papers usually cite older work, so the graph should have few cycles. We
+could group papers that form cycles, then process the groups from citing papers to cited papers. Only groups with
+cycles would need repeated updates. This works with the approach in 2.6: if dangling scores use `v`, we can leave
+them out and scale the final scores. But finding the groups adds complexity and needs extra memory, so we would try
+this only if standard PageRank is too slow.
+
+## 4. Suggested order
+
+1. **Find out why papers are missed** (3.1). This can start now.
+2. **Build a simple PageRank baseline** (2.6, 3.8).
+3. **Build the OpenAlex test set** (3.2), and use it to evaluate all later changes.
+4. **Try the fixes that match the causes found:** fields, field weights or a prior (3.3, 3.4).
+5. **Try topic-sensitive PageRank** (3.7).
+6. **Compare expansion and semantic search** (3.5, 3.6) if different wording is a major cause.
+
+**PageRank decisions still open:**
+
+| Decision | Suggested starting point | Alternative |
+|---|---|---|
+| Graph | All 510M papers, with scores exported for full-en | full-en only |
+| Paper numbering | full-en search ids first | Reorder for compression and memory access |
+| `d` and `v` | Compare `d = 0.85` and `d = 0.5` with a uniform `v`, then try other options for `v` | Start with a `v` that favors research papers or recent papers |
+| Using the scores | Rerank BMW's results | Use them inside BMW |

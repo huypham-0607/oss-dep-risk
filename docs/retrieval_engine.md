@@ -84,49 +84,46 @@ BM25: IDF naturally discounts collision-heavy stems, and multi-term queries dilu
 #### 2.2.2) Inverted Index List (Posting List) — implemented
 
 **Language boundary**: Python's job stops at producing tokens (2.2.1), plus one more thing — a dense doc_id
-remapping (`tokenizer.py`'s `build_doc_id_lookup`, writing `doc_id_lookup.bin`). Raw OpenAlex numeric IDs are
-sparse and can exceed `int32`, so every document gets ranked into a dense `[0,N)` id once, up front; everything
-downstream (posting lists, doc lengths, and eventually the graph) indexes by this id instead, which is what
-makes flat-array O(1) lookups possible everywhere else. Everything past tokenization — dictionary, inversion,
-sorting, block-max metadata, serialization, merge — is C++.
+remapping (`tokenizer.py`'s `build_doc_id_lookup`, writing `lookup/doc_ids.bin`: a header, then every raw id in
+sorted order, so a document's mapped id is its position). Raw OpenAlex numeric IDs are sparse, so every document
+gets ranked into a dense `[0,N)` id once, up front; everything downstream (posting lists, doc lengths, and
+eventually the graph) indexes by this id instead, which is what makes flat-array O(1) lookups possible everywhere
+else. Everything past tokenization — dictionary, inversion, sorting, block-max metadata, serialization, merge — is
+C++.
 
-**Build pipeline, three stages, each its own file** (`cpp/src/lexical/`):
+**Build pipeline**, driven by `build_index` (`cpp/src/lexical/`), one pass over the token stream:
 
 | Stage | File | Output |
 |---|---|---|
-| SPIMI partial-block construction | `construct_inverted_blocks.cpp` | `block_*.bin`, one set per memory-limited chunk |
-| Document length table | `construct_doc_len_list.cpp` | `doc_len_list.bin`, dense array by doc_id |
-| K-way merge + BMW block-metadata | `merge_inverted_blocks.cpp` | `posting_*.bin` + one consolidated `block_meta.bin` |
+| SPIMI partial-block construction, counting document lengths in the same pass (`DocLenCounter`) | `construct_inverted_blocks.cpp` | `block_*.bin`, one per memory-limited chunk |
+| K-way merge + BMW block metadata, one term at a time in byte order | `merge_inverted_blocks.cpp`, `index_writer.cpp` | `posting_*.bin`, the term and block files, `doc_len.bin`, then `metadata.bin` last |
 
-Shared pieces both later stages depend on: `posting_list.cpp` (`PostingItem`/`PostingList`), `bm25.cpp`
+Shared pieces both stages depend on: `posting_list.cpp` (`PostingItem`/`PostingList`), `bm25.cpp`
 (`calc_BM25`/`bm25_saturation`), `token_stream.cpp` (`read_token`, the tokenizer wire-format reader).
 
-**Per-term storage — two arrays, not one flat list**, as planned, now with the open questions resolved:
+**The index on disk (format 3, `docs/lexical_opt.md` §3).** Every file but the posting files is a flat array after
+a 16-byte header, memory-mapped by `IndexReader` (`index_reader.cpp`); nothing is parsed into the heap at load.
 
-| Array | Contents | Purpose |
+| File | Contents | Purpose |
 |---|---|---|
-| Block metadata (`BlockMeta`, in `block_meta.bin`) | `doc_id` (block's start doc), `start_addr`, `block_ub` | Scanned to decide skip/no-skip *without* touching postings |
-| Posting data (`posting_*.bin`) | `doc_id` delta + `tf`, sorted, delta-encoding resets at each block boundary | Only read for blocks that survive pruning |
+| `term_strings.bin`, `term_index.bin` | Every term's bytes, and one 40-byte record per term in byte order (string offset, `end_addr`, `doc_count`, `first_block`, `term_ub`, `file_index`), plus a sentinel | Binary search for a query term |
+| `block_doc_ids.bin`, `block_addrs.bin`, `block_ubs.bin` | Per block: first doc id, start address, BM25 upper bound; a term's blocks are `[first_block, next term's first_block)` | Scanned to decide skip/no-skip *without* touching postings |
+| `doc_len.bin` | One 16-bit length per doc id; its size is `N` | BM25 length normalization |
+| `posting_*.bin` | `doc_id` delta + `tf`, sorted, delta-encoding resets at each block boundary | Only read for blocks that survive pruning |
+| `metadata.bin` | k1, b, avgdl, block size, split size, and every count | Written last, so it marks a finished build |
 
-- **`file_index` lives on `TermMeta`, not `BlockMeta`**: `build_posting_list` writes one term's entire posting
-  list in a single call, so every block it produces for that term always lands in whichever `posting_*.bin`
-  file was open at the time — a term's blocks never span multiple files, so storing `file_index` per-block was
-  pure redundancy (one term can have many blocks, each paying for the same repeated 4 bytes).
+- **`file_index` is per term, not per block**: `build_posting_list` writes one term's entire posting list in a
+  single call, so every block it produces for that term always lands in whichever `posting_*.bin` file was open at
+  the time — a term's blocks never span multiple files.
 - **Block size**: a fixed posting count per block (constructor parameter, default 128), not a byte budget.
 - **Score vs. impact, resolved**: `block_ub`/`term_ub` store the *full* BM25 upper bound (`IDF * saturation`),
   not raw impact. This ties the index to whatever `k1`/`b` it was built with — retuning needs a full rebuild —
   accepted as the tradeoff. Computed in two passes since `df_t` (needed for `IDF`) isn't known until a term's
   postings are fully merged: the saturation term is computed per-block during the merge, then every block's
   bound is multiplied by `IDF` retroactively once `df_t` is final.
-- **`BlockMeta.doc_id` is always absolute in memory**, binary-searchable directly with no reconstruction step
-  by the caller. Only the on-disk *serialization* delta-encodes consecutive blocks' start `doc_id` (VBE
-  compressed, same scheme as posting deltas) — `write_block_meta_file` encodes the delta, `read_block_meta_file`
-  reconstructs the absolute value while loading.
-- **One consolidated `block_meta.bin`**, not one file per term and not scattered across the `posting_*.bin`
-  files. It's small relative to the posting data it describes (roughly `block_size`:1 smaller), so it's meant
-  to be fully loaded/`mmap()`-ed and kept resident for the query engine's whole lifetime, while posting data
-  stays properly out-of-core.
-- 89 GoogleTest cases across the files above (`ctest --test-dir build`, or `./build/<name>_tests` per file).
+- **Block doc ids are absolute**, binary-searchable directly in `block_doc_ids.bin`.
+- **Checking an index**: `startorch verify-index --profile <name>` checks every invariant the engine relies on
+  (`index_verifier.cpp`; `docs/lexical_opt.md` §5.2).
 
 See §2.2.3 below for query-time traversal, the part that actually answers a query using this index.
 
@@ -155,11 +152,6 @@ these tests, not by manual review: one function computed the correct "skip to he
 returned a placeholder value by mistake instead of using it; a second function read metadata from the wrong
 path and silently returned zero results for every query, regardless of what was actually indexed. Both are
 fixed, and both now have a regression test guarding them.
-
-**Not yet done**: there is no way to run a query from outside C++ yet. The plan is for Python to turn a query
-string into search terms — reusing the same tokenizer used to build the index, so terms match exactly — and
-call into the C++ engine to get results back, plus a real CLI command for it. That hookup is the current next
-step; see the project root `README.md` for the up-to-date roadmap.
 
 ## 3. Readings
 

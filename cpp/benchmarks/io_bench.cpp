@@ -5,15 +5,14 @@
  *
  *   io_bench tokens    <token_*.bin>        read_token(SafeFile) vs read_token(BufferedReader)
  *   io_bench partial   <block_*.bin>        read_vbe(FILE*) + fread vs BufferedReader, as the merge reads
- *   io_bench doclen    <doc_len_list.bin>   read_doc_len_entry(SafeFile) loop vs read_doc_len_list
- *   io_bench blockmeta <block_meta.bin>     read_block_meta_file
+ *
+ * The doclen and blockmeta modes went with index format 2 (lexical_opt's
+ * phase 5): format 3 is memory-mapped, not read through a stream.
  *
  * Warm the page cache first (e.g. cat file > /dev/null) to measure CPU cost
  * rather than the drive.
  */
 
-#include "startorch/lexical/construct_doc_len_list.h"
-#include "startorch/lexical/merge_inverted_blocks.h"
 #include "startorch/lexical/token_stream.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/vbe.h"
@@ -23,10 +22,6 @@
 #include <format>
 #include <iostream>
 #include <string>
-#include <vector>
-
-// Legacy reader, defined in construct_doc_len_list.cpp and kept for tests.
-bool read_doc_len_entry(const SafeFile& in_file, unsigned long long* const ptr_offset, unsigned int* const ptr_freq);
 
 namespace {
     using clock_type = std::chrono::steady_clock;
@@ -46,7 +41,7 @@ namespace {
 
 int main(int argc, char** argv) {
     if (argc != 3) {
-        std::cerr << "Usage: " << argv[0] << " <tokens|partial|doclen|blockmeta> <file>\n";
+        std::cerr << "Usage: " << argv[0] << " <tokens|partial> <file>\n";
         return 1;
     }
     const std::string mode = argv[1];
@@ -125,42 +120,6 @@ int main(int argc, char** argv) {
 
         if (legacy_n != buffered_n) std::cerr << "record count mismatch\n";
         report(mode, buffered_n, legacy_s, buffered_s);
-    }
-    else if (mode == "doclen") {
-        unsigned long long legacy_n = 0;
-        std::vector<unsigned int> legacy_list, buffered_list;
-
-        auto start = clock_type::now();
-        {
-            SafeFile in(path, "rb");
-            unsigned long long doc_id = 0, delta;
-            unsigned int freq;
-            while (read_doc_len_entry(in, &delta, &freq)) {
-                doc_id += delta;
-                if (doc_id >= legacy_list.size()) legacy_list.resize(doc_id + 1, 0);
-                legacy_list[doc_id] = freq;
-                ++legacy_n;
-            }
-        }
-        const double legacy_s = seconds_since(start);
-
-        start = clock_type::now();
-        read_doc_len_list(path, buffered_list);
-        const double buffered_s = seconds_since(start);
-
-        if (legacy_list != buffered_list) std::cerr << "doc length mismatch\n";
-        report(mode, legacy_n, legacy_s, buffered_s);
-    }
-    else if (mode == "blockmeta") {
-        auto start = clock_type::now();
-        auto terms = read_block_meta_file(path);
-        const double seconds = seconds_since(start);
-        unsigned long long blocks = 0;
-        for (const auto& [term, meta] : terms) blocks += meta.block_meta_list.size();
-        std::cout << std::format(
-            "blockmeta terms={} blocks={} read_block_meta_file={:.2f}s ({:.0f} ns/block)\n",
-            terms.size(), blocks, seconds, seconds / blocks * 1e9
-        );
     }
     else {
         std::cerr << "Unknown mode " << mode << "\n";

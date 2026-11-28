@@ -15,6 +15,7 @@ from .lexical.tokenizer import Tokenizer
 from .lexical.build_posting import PostingBuilder
 from .lexical.doc_id_lookup import DocIdLookup
 from .lexical.search import Searcher, SearchResult, read_query_file
+from .lexical.verify import verify_profile
 
 # The package ships py.typed, so type checkers treat only these names as
 # exported; anything imported above but left out here is private.
@@ -28,4 +29,5 @@ __all__ = [
     "PostingBuilder",
     "DocIdLookup",
     "Searcher", "SearchResult", "read_query_file",
+    "verify_profile",
 ]

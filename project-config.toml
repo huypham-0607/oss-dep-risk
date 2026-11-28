@@ -20,7 +20,7 @@ partial = "posting/partial"
 query-result = "query_result"
 
 [files]
-lookup = "doc_id_lookup.bin"
+lookup = "doc_ids.bin"           # lookup format 2 (doc_id_lookup.py); was doc_id_lookup.bin
 
 # One table per profile.
 #   kind         "openalex" (a filter over the Works corpus) or "msmarco".

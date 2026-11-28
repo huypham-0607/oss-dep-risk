@@ -22,19 +22,19 @@
 #include "startorch/lexical/file_names.h"
 #include "startorch/lexical/posting_list.h"
 #include "startorch/lexical/bm25.h"
-#include "startorch/lexical/construct_doc_len_list.h"
+#include "startorch/lexical/index_writer.h"
 #include "startorch/utils/file_io.h"
 #include "startorch/utils/vbe.h"
 #include "startorch/utils/logger.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <optional>
 #include <queue>
 #include <stdexcept>
-#include <unordered_map>
-#include <optional>
 
 namespace fs = std::filesystem;
 
@@ -64,9 +64,9 @@ namespace {
 }
 
 BlockMeta::BlockMeta(
-    unsigned long long _doc_id,
-    size_t _start_addr,
-    float _block_ub
+    doc_id_t _doc_id,
+    addr_t _start_addr,
+    score_t _block_ub
 ) :
 doc_id(_doc_id),
 start_addr(_start_addr),
@@ -209,8 +209,7 @@ private:
  *
  * block_ub is left as the saturation-only term (see bm25_saturation) -
  * the caller multiplies in IDF once df_t is known. BlockMeta.doc_id is
- * this block's absolute start_doc_id (delta-encoding only happens later,
- * at serialization - see write_block_meta_file).
+ * this block's absolute start_doc_id.
  *
  * @param bytes_written accumulator, incremented by the bytes actually written.
  */
@@ -257,7 +256,7 @@ size_t build_posting_list(
     const std::vector<unsigned int>& doc_len_list,
     BufferedWriter& out_file,
     const unsigned int file_index,
-    std::unordered_map<std::string,TermMeta>& term_meta_mapping,
+    TermMeta& term_meta,
     const int block_size,
     const float avgdl,
     const float k1,
@@ -276,7 +275,10 @@ size_t build_posting_list(
         }
     }
 
-    TermMeta& term_meta = term_meta_mapping[term];
+    // The caller reuses one TermMeta for every term, so the block list keeps
+    // its capacity instead of being reallocated 24.7M times on full-en.
+    term_meta.block_meta_list.clear();
+    term_meta.doc_count = 0;
     term_meta.file_index = file_index;
     PostingList buffer;
     size_t total_size = 0;
@@ -341,108 +343,15 @@ size_t build_posting_list(
     return total_size;
 }
 
-/**
- * @brief Serialize term_meta_mapping into a single consolidated file:
- * for each term, (term_size, term_bytes, term_ub, end_addr, doc_count,
- * file_index, block_count), followed by block_count blocks of
- * (delta<vbe>, start_addr, block_ub).
- *
- * file_index is written once per term, not once per block - every block
- * belonging to a term lands in the same posting_*.bin file, since
- * build_posting_list writes a whole term in one call (see TermMeta).
- *
- * No leading term count - read_block_meta_file reads until a clean EOF.
- */
-void write_block_meta_file(
-    const fs::path& out_path,
-    const std::unordered_map<std::string, TermMeta>& term_meta_mapping
-) {
-    BufferedWriter out_file(out_path);
-
-    for (const auto& [term, term_meta] : term_meta_mapping) {
-        unsigned short term_size = term.size();
-        out_file.write(term_size);
-        out_file.fwrite(term.c_str(), sizeof(char), term_size);
-
-        out_file.write(term_meta.term_ub);
-        out_file.write(term_meta.end_addr);
-        out_file.write(term_meta.doc_count);
-        out_file.write(term_meta.file_index);
-
-        unsigned int block_count = term_meta.block_meta_list.size();
-        out_file.write(block_count);
-
-        unsigned char vbe_buffer[BUFFER_LIMIT];
-        unsigned long long prev_start_doc_id = 0;
-        for (const BlockMeta& block : term_meta.block_meta_list) {
-            unsigned long long delta = block.doc_id - prev_start_doc_id;
-            prev_start_doc_id = block.doc_id;
-
-            int encode_length = vbe_encode(delta, vbe_buffer);
-            out_file.fwrite(vbe_buffer, sizeof(unsigned char), encode_length);
-            out_file.write(block.start_addr);
-            out_file.write(block.block_ub);
-        }
-    }
-}
-
-std::vector<std::pair<std::string, TermMeta>> read_block_meta_file(
-    const fs::path& in_path
-) {
-    BufferedReader in_file(in_path);
-    std::vector<std::pair<std::string, TermMeta>> result;
-
-    while (true) {
-        unsigned short term_size;
-        if (!in_file.read(term_size)) break;
-
-        std::string term(term_size, '\0');
-        fread_field(in_file, term.data(), sizeof(char), term_size);
-
-        TermMeta term_meta;
-        read_field(in_file, term_meta.term_ub);
-        read_field(in_file, term_meta.end_addr);
-        read_field(in_file, term_meta.doc_count);
-        read_field(in_file, term_meta.file_index);
-
-        unsigned int block_count;
-        read_field(in_file, block_count);
-        term_meta.block_meta_list.reserve(block_count);
-
-        unsigned long long cur_start_doc_id = 0;
-        for (unsigned int i = 0; i < block_count; i++) {
-            unsigned long long delta;
-            read_field_vbe(in_file, delta);
-            cur_start_doc_id += delta;
-
-            size_t start_addr;
-            float block_ub;
-            read_field(in_file, start_addr);
-            read_field(in_file, block_ub);
-
-            term_meta.block_meta_list.emplace_back(cur_start_doc_id, start_addr, block_ub);
-        }
-
-        result.emplace_back(std::move(term), std::move(term_meta));
-    }
-
-    return result;
-}
-
-void write_metadata(
-    const fs::path& out_path,
-    const float k1,
-    const float b,
-    const float avgdl,
-    const int block_size,
-    const size_t split_size
-) {
+void write_metadata(const fs::path& out_path, const IndexMetadata& meta) {
     // Human-readable copy, for inspection only - never read back by
     // read_metadata.
     SafeFile txt_file(out_path, "w");
     const std::string text = std::format(
-        "format_version={}\nk1={}\nb={}\navgdl={}\nblock_size={}\nsplit_size={}\n",
-        METADATA_FORMAT_VERSION, k1, b, avgdl, block_size, split_size
+        "format_version={}\nk1={}\nb={}\navgdl={}\nblock_size={}\nsplit_size={}\n"
+        "n_docs={}\nterm_count={}\nblock_count={}\nposting_file_count={}\n",
+        METADATA_FORMAT_VERSION, meta.k1, meta.b, meta.avgdl, meta.block_size, meta.split_size,
+        meta.n_docs, meta.term_count, meta.block_count, meta.posting_file_count
     );
     if (std::fputs(text.c_str(), txt_file.get()) < 0) {
         throw std::runtime_error(std::format(
@@ -452,36 +361,38 @@ void write_metadata(
     }
 
     // Binary twin - authoritative, exact, what read_metadata actually parses:
-    // magic, format version, then the parameters. No paths: every index file
-    // sits next to metadata.bin (see load_index).
+    // magic, format version, then the fields, at their declared widths. No
+    // paths: every index file sits next to metadata.bin (see IndexReader).
     fs::path bin_path = out_path;
     bin_path.replace_extension(file_names::METADATA_BIN_EXTENSION);
-    SafeFile bin_file(bin_path, "wb");
+    BufferedWriter bin_file(bin_path, MIN_BUF_SIZE);
 
     char magic[sizeof(METADATA_MAGIC)];
     std::memcpy(magic, METADATA_MAGIC, sizeof(magic));
-    unsigned int version = METADATA_FORMAT_VERSION;
-    float k1_v = k1, b_v = b, avgdl_v = avgdl;
-    int block_size_v = block_size;
-    size_t split_size_v = split_size;
+    std::uint32_t version = METADATA_FORMAT_VERSION;
+    float k1 = meta.k1, b = meta.b, avgdl = meta.avgdl;
+    std::int32_t block_size = meta.block_size;
+    std::uint64_t split_size = meta.split_size;
+    doc_id_t n_docs = meta.n_docs;
+    count_t term_count = meta.term_count;
+    count_t block_count = meta.block_count;
+    count_t posting_file_count = meta.posting_file_count;
 
     bin_file.fwrite(magic, sizeof(char), sizeof(magic));
-    bin_file.fwrite(&version, sizeof(version), 1);
-    bin_file.fwrite(&k1_v, sizeof(k1_v), 1);
-    bin_file.fwrite(&b_v, sizeof(b_v), 1);
-    bin_file.fwrite(&avgdl_v, sizeof(avgdl_v), 1);
-    bin_file.fwrite(&block_size_v, sizeof(block_size_v), 1);
-    bin_file.fwrite(&split_size_v, sizeof(split_size_v), 1);
+    bin_file.write(version);
+    bin_file.write(k1);
+    bin_file.write(b);
+    bin_file.write(avgdl);
+    bin_file.write(block_size);
+    bin_file.write(split_size);
+    bin_file.write(n_docs);
+    bin_file.write(term_count);
+    bin_file.write(block_count);
+    bin_file.write(posting_file_count);
+    bin_file.close();
 }
 
-void read_metadata(
-    const fs::path& in_path,
-    float& k1,
-    float& b,
-    float& avgdl,
-    int& block_size,
-    size_t& split_size
-) {
+IndexMetadata read_metadata(const fs::path& in_path) {
     BufferedReader in_file(in_path, MIN_READ_BUFFER_SIZE * 4);
 
     char magic[sizeof(METADATA_MAGIC)];
@@ -493,7 +404,7 @@ void read_metadata(
         ));
     }
 
-    unsigned int version;
+    std::uint32_t version;
     read_field(in_file, version);
     if (version != METADATA_FORMAT_VERSION) {
         throw std::runtime_error(std::format(
@@ -502,11 +413,29 @@ void read_metadata(
         ));
     }
 
-    read_field(in_file, k1);
-    read_field(in_file, b);
-    read_field(in_file, avgdl);
+    IndexMetadata meta;
+    std::int32_t block_size;
+    std::uint64_t split_size;
+    read_field(in_file, meta.k1);
+    read_field(in_file, meta.b);
+    read_field(in_file, meta.avgdl);
     read_field(in_file, block_size);
     read_field(in_file, split_size);
+    read_field(in_file, meta.n_docs);
+    read_field(in_file, meta.term_count);
+    read_field(in_file, meta.block_count);
+    read_field(in_file, meta.posting_file_count);
+    meta.block_size = block_size;
+    meta.split_size = split_size;
+
+    std::uint8_t extra;
+    if (in_file.read(extra)) {
+        throw std::runtime_error(std::format(
+            "{} is longer than a format {} metadata file. Rebuild the index.",
+            in_path.string(), METADATA_FORMAT_VERSION
+        ));
+    }
+    return meta;
 }
 
 void merge_partial_blocks(
@@ -530,7 +459,7 @@ void merge_partial_blocks(
     );
     unsigned long long N = doc_len_list.size();
 
-    std::vector<fs::path> in_paths = glob_files(in_dir, "", file_names::PARTIAL_BLOCK_EXT);
+    std::vector<fs::path> in_paths = glob_files(in_dir, file_names::PARTIAL_BLOCK_PREFIX, file_names::PARTIAL_BLOCK_EXT);
     sort(in_paths.begin(), in_paths.end());
 
 
@@ -551,12 +480,17 @@ void merge_partial_blocks(
 
     logger.log("Started merging inverted index blocks.");
 
-    std::unordered_map<std::string, TermMeta> term_meta_mapping;
     size_t cur_disk_usage = 0;
     unsigned int file_index = 0;
 
     std::optional<BufferedWriter> out_file;
     out_file.emplace(out_dir / file_names::posting_file_name(file_index));
+
+    // The term and block files, appended one finished term at a time: the
+    // heap yields terms in byte order, the order term_index.bin needs, so no
+    // term's metadata is kept once it is written.
+    IndexWriter index_writer(out_dir);
+    TermMeta term_meta;
 
     while (!string_heap.empty()) {
         std::string term = string_heap.top().first;
@@ -574,13 +508,14 @@ void merge_partial_blocks(
             doc_len_list,
             *out_file,
             file_index,
-            term_meta_mapping,
+            term_meta,
             params.block_size,
             avgdl,
             params.k1,
             params.b,
             N
         );
+        index_writer.add_term(term, term_meta);
 
         // Streams that still have data after being drained past `term` need
         // to go back into the heap under their new current term - otherwise
@@ -592,6 +527,7 @@ void merge_partial_blocks(
         }
 
         if (cur_disk_usage && cur_disk_usage + disk_required > params.split_size) {
+            out_file->close();
             ++file_index;
             cur_disk_usage = 0;
             out_file.emplace(out_dir / file_names::posting_file_name(file_index));
@@ -599,87 +535,28 @@ void merge_partial_blocks(
 
         cur_disk_usage += disk_required;
     }
+    out_file->close();
     out_file.reset();
 
-    write_block_meta_file(out_dir / file_names::BLOCK_META, term_meta_mapping);
+    index_writer.finish();
+    // Written from the same lengths the block bounds were computed with, so
+    // doc_len.bin and N cannot disagree with the bounds.
+    write_doc_len_file(out_dir / file_names::DOC_LEN, doc_len_list);
 
     logger.log("Finished merging inverted index blocks. Writing metadata...");
 
-    write_metadata(
-        out_dir / file_names::METADATA_TXT,
-        params.k1,
-        params.b,
-        avgdl,
-        params.block_size,
-        params.split_size
-    );
+    // Last: metadata.bin existing marks a finished build.
+    IndexMetadata meta;
+    meta.k1 = params.k1;
+    meta.b = params.b;
+    meta.avgdl = avgdl;
+    meta.block_size = params.block_size;
+    meta.split_size = params.split_size;
+    meta.n_docs = N;
+    meta.term_count = index_writer.term_count();
+    meta.block_count = index_writer.block_count();
+    meta.posting_file_count = static_cast<count_t>(file_index) + 1;
+    write_metadata(out_dir / file_names::METADATA_TXT, meta);
 
     logger.log("Finished writing metadata.");
-}
-
-void merge_inverted_blocks(
-    const fs::path& in_dir,
-    const fs::path& out_dir,
-    const BuildParams& params
-) {
-    params.validate();
-
-    std::vector<unsigned int> doc_len_list;
-    read_doc_len_list(out_dir / file_names::DOC_LEN_LIST, doc_len_list);
-    const auto [total_docs, total_frequency] = read_doc_len_meta(out_dir / file_names::DOC_LEN_META);
-
-    merge_partial_blocks(in_dir, out_dir, doc_len_list, total_docs, total_frequency, params);
-}
-
-void merge_inverted_blocks(
-    const fs::path& in_dir,
-    const fs::path& out_dir,
-    const float k1,
-    const float b,
-    const int block_size,
-    const size_t split_size
-) {
-    BuildParams params;
-    params.k1 = k1;
-    params.b = b;
-    params.block_size = block_size;
-    params.split_size = split_size;
-    merge_inverted_blocks(in_dir, out_dir, params);
-}
-
-IndexMeta load_index(const fs::path& meta_path) {
-    IndexMeta index;
-    read_metadata(meta_path, index.k1, index.b, index.avgdl, index.block_size, index.split_size);
-
-    // Every index file sits next to metadata.bin.
-    index.posting_dir = meta_path.parent_path();
-    index.terms = read_block_meta_file(index.posting_dir / file_names::BLOCK_META);
-    return index;
-}
-
-std::vector<std::pair<std::string, unsigned int>> read_term_df_mapping (
-    const fs::path& meta_path
-) {
-    Logger logger(__FILE_NAME__, Logger::INFO);
-
-    logger.log(std::format("Fetching TermMeta from {}.", meta_path.string()));
-    IndexMeta index = load_index(meta_path);
-    logger.log(std::format("Finished fetching TermMeta from {}.", meta_path.string()));
-
-    std::vector<std::pair<std::string, unsigned int>> results;
-    results.reserve(index.terms.size());
-    for (auto& [term, metadata] : index.terms) {
-        results.emplace_back(std::move(term), metadata.doc_count);
-    }
-
-    logger.log(std::format("Sorting (term, df) mapping..."));
-
-    std::sort(results.begin(), results.end(), [&] (
-        const std::pair<std::string, unsigned int>& a, const std::pair<std::string, unsigned int>& b) {
-            return a.second > b.second;
-        }
-    );
-    logger.log(std::format("Finished sorting (term, df) mapping."));
-
-    return results;
 }

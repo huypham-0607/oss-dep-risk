@@ -1,7 +1,7 @@
 """The startorch command-line interface.
 
-Four commands: ingest, gen-works-subset, build-posting (tokenizer plus the C++
-index build), and query. Every path and build parameter comes from
+Five commands: ingest, gen-works-subset, build-posting (tokenizer plus the C++
+index build), verify-index, and query. Every path and build parameter comes from
 project-config.toml through startorch.utils.paths; this module only parses
 arguments and dispatches.
 
@@ -11,10 +11,11 @@ Typical usage example:
 """
 
 import argparse
+import sys
 
 from startorch import (
     EntityIngestor, PostingBuilder, Searcher, WorksSubsetter,
-    corpus_paths, get_logger, profile, profile_names,
+    corpus_paths, get_logger, profile, profile_names, verify_profile,
 )
 
 logger = get_logger(__name__)
@@ -61,6 +62,17 @@ def cmd_build_posting(args: argparse.Namespace) -> None:
         args: Parsed arguments, with profile.
     """
     PostingBuilder(profile(args.profile)).build()
+
+def cmd_verify_index(args: argparse.Namespace) -> None:
+    """Runs `verify-index`: prints every check, and exits with 1 if any failed.
+
+    Args:
+        args: Parsed arguments, with profile.
+    """
+    result = verify_profile(profile(args.profile))
+    print(result.summary())
+    if not result.ok:
+        sys.exit(1)
 
 def cmd_query(args: argparse.Namespace) -> None:
     """Runs `query` and prints one "raw_id score" line per hit, best first.
@@ -119,6 +131,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Profile to build (see project-config.toml). Copied OpenAlex profiles need gen-works-subset first."
     )
     build_posting_parser.set_defaults(func=cmd_build_posting)
+
+    # verify_index
+    verify_index_parser = subparsers.add_parser(
+        "verify-index", help="Check a finished index and its doc-id lookup; exits with 1 if anything fails."
+    )
+    verify_index_parser.add_argument(
+        "--profile",
+        required=True,
+        choices=profile_names(),
+        help="Profile whose index to check (see project-config.toml)."
+    )
+    verify_index_parser.set_defaults(func=cmd_verify_index)
 
     # query
     query_parser = subparsers.add_parser("query", help="Retrieve top-k documents relevant to a query")

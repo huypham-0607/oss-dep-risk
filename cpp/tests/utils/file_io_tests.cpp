@@ -330,6 +330,19 @@ namespace BufferedWriterTest {
         }
     }
 
+    TEST_F(BufferedWriterTest, CloseFlushesThenRejectsFurtherWrites) {
+        fs::path file_name = tmp_path / "closed.bin";
+        BufferedWriter writer(file_name, MIN_BUF_SIZE);
+        std::string payload = "written before close";
+        writer.fwrite(payload.data(), sizeof(char), payload.size());
+
+        ASSERT_NO_THROW(writer.close());
+        EXPECT_EQ(fs::file_size(file_name), payload.size()) << "close() flushes the buffer";
+        EXPECT_NO_THROW(writer.close()) << "a second close() does nothing";
+        EXPECT_THROW(writer.fwrite(payload.data(), sizeof(char), payload.size()), std::runtime_error);
+        EXPECT_EQ(fs::file_size(file_name), payload.size()) << "nothing written after close()";
+    }
+
     TEST_F(BufferedWriterTest, DoesNotPhysicallyWriteUntilBufferFillsOrDestructs) {
         fs::path file_name = tmp_path / "deferred.bin";
         BufferedWriter writer(file_name, MIN_BUF_SIZE);

@@ -1,7 +1,7 @@
 #ifndef CONSTRUCT_INVERTED_BLOCKS_H
 #define CONSTRUCT_INVERTED_BLOCKS_H
 
-#include "startorch/lexical/construct_doc_len_list.h"
+#include "startorch/lexical/doc_len_counter.h"
 #include "startorch/lexical/posting_list.h"
 #include "startorch/utils/file_io.h"
 
@@ -41,7 +41,7 @@ void write_partial_index(
  * The token stream may arrive in any doc_id order, as long as each
  * document's tokens are contiguous. Every posting list is sorted by doc_id
  * when written, and partial blocks may overlap in doc_id range -
- * merge_inverted_blocks' heap merge handles both.
+ * the merge's heap (merge_partial_blocks) handles both.
  *
  * When doc_lens is given, document lengths are counted during this same
  * pass (see build_index), so no separate pass over the token stream is

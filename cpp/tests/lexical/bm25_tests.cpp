@@ -83,6 +83,15 @@ TEST(BM25IdfTest, ExactAtCorpusScale) {
     ASSERT_NEAR(bm25_idf(345000000ull, 1), std::log1p((N - 0.5) / 1.5), 1e-5);
 }
 
+TEST(BM25IdfTest, ExactPastThe32BitDocumentLimit) {
+    // N and df_t are 64-bit (count_t). Past 2^32 a 32-bit count would wrap
+    // and give a wildly wrong IDF; here N = 5 billion, df = 1 and df = N - 1.
+    const count_t N = 5000000000ull;
+    const double n = static_cast<double>(N);
+    ASSERT_NEAR(bm25_idf(N, 1), std::log1p((n - 0.5) / 1.5), 1e-5);
+    ASSERT_NEAR(bm25_idf(N, N - 1), std::log1p(1.5 / (n - 0.5)), 1e-9);
+}
+
 TEST(CalcBM25Test, ScoreStaysPositiveWhenTermInEveryDocument) {
     // df_t == N still carries a small positive IDF, so the score is
     // positive rather than zero.
